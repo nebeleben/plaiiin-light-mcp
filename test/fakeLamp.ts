@@ -223,7 +223,7 @@ const ROUTES: Route[] = [
     const sc = s.scenes.get(m[1]!); if (!sc) return send(res, 404, 'no such scene'); send(res, 200, sc);
   } },
   { method: 'PUT', re: /^\/api\/scenes\/([\w-]{1,32})$/, min: 'creator', aiPerm: 'scenes', handle: (c) => {
-    if (!c.s.scenes.has(c.m[1]!) && c.s.scenes.size >= 32) return send(c.res, 507, 'scene store full');
+    if (!c.s.scenes.has(c.m[1]!) && c.s.scenes.size >= 32) return send(c.res, 507, { error: 'scene limit reached', code: 507 });
     c.s.scenes.set(c.m[1]!, json(c)); ok(c.res);
   } },
   { method: 'DELETE', re: /^\/api\/scenes\/([\w-]+)$/, min: 'creator', aiPerm: 'scenes', handle: (c) => {
