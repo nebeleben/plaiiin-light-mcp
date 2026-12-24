@@ -155,8 +155,8 @@ describe.skipIf(!hasTarget(root, 'npm'))('npm package plaiiinlight-mcp', () => {
     await withClient(['--profile', 'gemini'], { HOME: seededHome() }, async (c) => {
       expect(c.getServerVersion()).toMatchObject({ name: 'plaiiin-lamps', version: pkg.version });
       expect((await c.listTools()).tools.length).toBeGreaterThanOrEqual(30);
-      expect((await c.listPrompts()).prompts).toHaveLength(5);
-      expect((await c.listResources()).resources).toHaveLength(5);
+      expect((await c.listPrompts()).prompts).toHaveLength(6);
+      expect((await c.listResources()).resources).toHaveLength(6);
       expect(await lampNames(c)).toEqual(['gemini-lamp']);
     });
   }, 30_000);

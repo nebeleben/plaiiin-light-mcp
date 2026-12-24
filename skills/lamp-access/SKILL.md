@@ -40,7 +40,7 @@ never repeat, print or log a key or share link**, and never write one into a fil
 
 | Permission | Allows |
 |---|---|
-| `control` | power, colour, brightness, mode, play/next/prev/stop, activating scenes |
+| `control` | power, colour, brightness, mode, play/next/prev/stop, activating scenes, starting Plays |
 | `effects` | upload/delete effect scripts, validate/compile, set tunes |
 | `images` | draw, save, show, label, delete images |
 | `scenes` | create, capture, overwrite, delete scenes (activating is `control`) |
