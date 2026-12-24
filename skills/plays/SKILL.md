@@ -7,8 +7,9 @@ description: Use when the user wants several PlaiiinLight lamps set with one com
 
 A **Play** is a named list of entries. Each entry names one **lamp** or one **swarm** and what it
 does: show a **scene** stored on it, or switch **off**. Lamps without an entry are left alone.
-Starting a Play makes the scene entries start together at one shared moment (so timed scenes run
-in step) and switches those lamps on; `off` entries switch off.
+Starting a Play switches the lamps of its scene entries on and, when there are two or more scene
+entries, starts them together at one shared moment (so timed scenes run in step); `off` entries
+switch off.
 
 Plays are kept on this computer, for this assistant (`plays.json` next to the fleet). They are
 separate from the Theater tab of the apps: a Play made here does not appear there, and the other
@@ -20,6 +21,8 @@ skill).
 - `plays_list` — every Play with its entries, alphabetically. An entry is `{lamp, deviceId}` or
   `{swarm}` plus `{scene}` or `{off: true}`. An entry with a `problem` ("lamp not known to this
   assistant", "swarm has no known member") cannot run until the fleet is fixed. Makes no lamp request.
+  `unreadable: "plays.json"` means the file exists but cannot be read as Plays: it is kept, and the
+  next `play_put` moves it aside and names the backup in `movedAside` — tell the user both.
 - `play_put` — `{name, entries, confirm?}`; each entry has exactly one of `lamp` (name or deviceId)
   and `swarm` (a swarm id), and exactly one of `scene` (a scene name) and `off: true`. Creates the
   Play or replaces the one of that name.
@@ -59,11 +62,14 @@ the others:
 - `{target, ok: true, lamp}` — `lamp` is the one that got the request (for a swarm, one member; the
   swarm relays it).
 - `timed: true` — that scene runs a timeline.
-- `clock: false` — that lamp has no time sync and started on arrival, a little off the others. It is
-  still a success. Tell the user it can be switched on in the app's Time tab (an AI key cannot).
+- `clock: false` — that lamp started on arrival instead of at the shared moment, a little off the
+  others: it has no time (time sync, the app's Time tab — an AI key cannot switch it on) or its
+  firmware is older than 2.10. It is still a success; tell the user.
 - `{target, ok: false, reason}` — for example "lamp not known to this assistant", "swarm has no
-  known member", "scene missing on lamp", "not reachable", or a refusal naming the missing
-  permission. Report which entries failed and why; do not retry with another tool.
+  known member", "scene missing on lamp", "scene cannot start: no such script" (its start look
+  needs an effect or image the lamp lacks), an unreachable lamp ("192.168.1.20:80 unreachable …",
+  naming its address), or a refusal naming the missing permission. Report which entries failed and
+  why; do not retry with another tool.
 
 A Play never writes a scene, effect or image to a lamp; it only starts what is already there.
 

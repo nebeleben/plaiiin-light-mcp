@@ -15,7 +15,7 @@ own packaging folder:
 
 ```
 src/                     server source (TypeScript)
-skills/                  the five skills — one source for every target
+skills/                  the six skills — one source for every target
 test/                    vitest suites (fake lamp, stdio, packaging, release commit)
 vendor/shade-runtime.js  the lamps' script runtime, copied from the firmware's web portal
 scripts/                 targets, build helpers, notices generator, release commit, vendor check, smoke test
