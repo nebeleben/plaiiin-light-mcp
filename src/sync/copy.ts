@@ -83,8 +83,8 @@ export function imageFor(images: Record<string, ImagePayload> | undefined, id: u
 
 /**
  * Write a scene to a lamp with a `w`×`h` grid. The scripts its looks (the start look and every cue)
- * name travel along, each once: one the start look names must arrive, one named only by cues may be
- * missing (the lamp skips that part of the cue) and only gives a warning. Each image is re-saved on
+ * name travel along, each once and the start look's first: one the start look names must arrive, one
+ * named only by cues may be missing (the lamp skips that part of the cue) and only gives a warning. Each image is re-saved on
  * the target once and every look naming it rewritten to the new id — or, when it is for another grid
  * (or its pixels aren't available), left out of those looks with a warning. The scene is written
  * without the scene-level power (`on`); a cue keeps its own. `p.scene` is not changed.
@@ -97,7 +97,10 @@ export async function copyScene(
   const warnings: string[] = [];
   const { on: _power, ...scene } = structuredClone(p.scene);
   const all = looks(scene);
-  for (const s of p.scripts ?? []) {
+  const scripts = p.scripts ?? [];
+  // The start look's script first: if it fails, the copy fails before any cue script was written.
+  const ordered = [...scripts.filter((s) => s.name === scene.script), ...scripts.filter((s) => s.name !== scene.script)];
+  for (const s of ordered) {
     if (scene.script === s.name) { await copyScript(c, s); continue; }
     try {
       await copyScript(c, s);

@@ -154,6 +154,16 @@ describe('copyScene', () => {
     expect(l.state.scenes.has('fx')).toBe(false);
   });
 
+  it("uploads the start look's script first, so its failure writes no cue script", async () => {
+    const { l, c } = await lamp();
+    await expect(copyScene(c, { w: 2, h: 2 }, {
+      name: 'show', scene: { script: 'main', cues: [{ at: 10, script: 'extra' }] },
+      scripts: [{ name: 'extra', source: 'function shade(){}' }, { name: 'main', source: 'SYNTAXERR' }],
+    })).rejects.toThrow(/SyntaxError/);
+    expect(l.state.effects.has('extra')).toBe(false);
+    expect(l.state.scenes.has('show')).toBe(false);
+  });
+
   it('a cue keeps its own on', async () => {
     const { l, c } = await lamp();
     await copyScene(c, { w: 2, h: 2 }, { name: 'night', scene: { on: true, color: [9, 9, 9], cues: [{ at: 10, on: false }] } });

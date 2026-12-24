@@ -13,7 +13,7 @@ import { confirmContent, digest, stable } from './confirm';
 import { explain, failure, guard, lampArg, lampsArg, normLamps, result, type ToolContext } from './context';
 import { fanout, single, swarmFanout } from './fanout';
 import { fetchImage, gridOf } from './images';
-import { lampClock, sharedStart, startScene } from '../lamp/start';
+import { lampClock, sharedStart, startReport, startScene } from '../lamp/start';
 import { canPlayTimed, hasTimeline, looks, mentionsTimeline, TIMED_UNSUPPORTED, timelineNote } from '../lamp/timeline';
 
 const READ: Need = { minRole: 'user' };
@@ -127,13 +127,18 @@ async function expectedScene(c: LampClient, grid: { w: number; h: number }, b: B
   return doc;
 }
 
+/** Each lamp's stored scene as the confirmation step read it (null: none of that name); a lamp missing here was not read. */
+type StoredScenes = Map<string, SceneDoc | null>;
+
 /**
  * Which of `targets` would lose something: a scene of that name that the copy would change, or a different
- * uploaded script of the name of a script the bundle carries the source of. Only lamps that may write scenes are looked at.
+ * uploaded script of the name of a script the bundle carries the source of. Only lamps that may write scenes are looked at,
+ * and a lamp that will refuse a timed scene is not named. `stored` is what was read, for the write step.
  */
-async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, b: Bundle): Promise<{ replacing: string[]; what: string[] }> {
+async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, b: Bundle): Promise<{ replacing: string[]; what: string[]; stored: StoredScenes }> {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx, ids, READ, async (c, l) => {
+    if (hasTimeline(b.scene) && !(await canPlayTimed(c))) return { existing: undefined, scene: false, note: undefined, scripts: [] as string[] };
     const existing = await getScene(c, name);
     let scene = false;
     let note: string | undefined;
@@ -150,29 +155,38 @@ async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, 
         if (present(ls, s.name) && !builtIn(ls, s.name) && (await c.getText(`/api/js/${enc(s.name)}`)) !== s.source) scripts.push(s.name);
       }
     }
-    return { scene, note, scripts };
+    return { existing, scene, note, scripts };
   });
   const replacing: string[] = [];
   const what: string[] = [];
+  const stored: StoredScenes = new Map();
   for (const r of seen) {
     if (!r.ok) continue;
+    if (r.existing !== undefined) stored.set(r.deviceId, r.existing);
     if (r.scene) { replacing.push(`scene@${r.deviceId}`); what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ''}`); }
     for (const s of r.scripts) { replacing.push(`script ${s}@${r.deviceId}`); what.push(`script "${s}" on ${r.lamp}`); }
   }
-  return { replacing, what };
+  return { replacing, what, stored };
 }
 
-/** `doc` as it must be sent: a document that says nothing of the timeline would keep a stored one, an explicit empty `cues` removes it. */
-async function dropsStoredTimeline(c: LampClient, name: string, doc: SceneDoc): Promise<SceneDoc> {
-  const stored = mentionsTimeline(doc) ? null : await getScene(c, name);
-  return stored && hasTimeline(stored) ? { ...doc, cues: [] } : doc;
+/**
+ * `doc` as it must be sent: a document that says nothing of the timeline would keep a stored one, an explicit
+ * empty `cues` removes it — but only a timeline the confirmation step saw (`seen`, and so named in the summary).
+ * A lamp it could not read is read now; a timeline found then fails that lamp and nothing is written to it.
+ */
+async function dropsStoredTimeline(c: LampClient, name: string, doc: SceneDoc, seen: SceneDoc | null | undefined): Promise<SceneDoc> {
+  if (mentionsTimeline(doc)) return doc;
+  if (seen !== undefined) return seen && hasTimeline(seen) ? { ...doc, cues: [] } : doc;
+  const stored = await getScene(c, name);
+  if (stored && hasTimeline(stored)) throw new Error('its scene has a timeline: run again to confirm');
+  return doc;
 }
 
 /** Write a bundle to `targets` (after the confirmation step). Shared by scene_copy and library_push_scene. */
 async function writeBundle(
   ctx: ToolContext, tool: string, args: { confirm?: string }, targets: FleetLamp[], name: string, b: Bundle, from?: string,
 ): Promise<CallToolResult> {
-  const { replacing, what } = await overwrites(ctx, targets, name, b);
+  const { replacing, what, stored } = await overwrites(ctx, targets, name, b);
   if (replacing.length) {
     const ask = confirmContent(ctx, tool, args, args.confirm, bundleKey(b), [...replacing, ...targets.map((l) => `to@${l.deviceId}`)],
       `Overwrite ${what.join(', ')}${from ? ` with the scene from ${from}` : ' with the library scene'}.`);
@@ -180,7 +194,7 @@ async function writeBundle(
   }
   return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c, l) => {
     if (hasTimeline(b.scene) && !(await canPlayTimed(c))) throw new Error(TIMED_UNSUPPORTED);
-    const scene = await dropsStoredTimeline(c, name, b.scene);
+    const scene = await dropsStoredTimeline(c, name, b.scene, stored.get(l.deviceId));
     const warnings = await copyScene(c, await gridOf(c, l), { name, scene, scripts: b.scripts, images: b.images });
     return { name, ...(warnings.length ? { warning: warnings.join('; ') } : {}) };
   }) });
@@ -191,14 +205,15 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
 
   server.registerTool('scenes_list', {
     title: 'List scenes',
-    description: 'List the scenes saved on a lamp (name and document; up to 32), which one is active (`active`, null when the lamp no longer shows it) and whether the lamp can play timed scenes (`timedScenes`). Read-only.',
+    description: 'List the scenes saved on a lamp (name and document; up to 32), which one is active (`active`, null when the lamp no longer shows it) and whether the lamp can play timed scenes (`timedScenes`, left out when the lamp could not be asked). Read-only.',
     inputSchema: { lamp: lampArg },
     annotations: ro,
   }, async ({ lamp }) => guard(() => single(ctx, lamp, READ, async (c) => {
     const r = await c.get<{ scenes?: Array<{ name: string; scene: SceneDoc }> }>('/api/scenes');
     const st = await c.get<{ scene?: string | null }>('/api/state').catch(() => undefined);
     const scenes = r.scenes ?? [];
-    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null, timedScenes: await canPlayTimed(c) };
+    const timed = await canPlayTimed(c).catch(() => undefined);
+    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null, ...(timed !== undefined ? { timedScenes: timed } : {}) };
   })));
 
   server.registerTool('scene_get', {
@@ -226,15 +241,15 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args) => guard(async () => {
     const targets = ctx.registry.resolveTargets(normLamps(args.lamps));
-    const stale = await differing(ctx, targets, args.name, args.doc);
+    const { stale, stored } = await differing(ctx, targets, args.name, args.doc);
     if (stale.length) {
       const ask = confirmContent(ctx, 'scene_put', args, args.confirm, args.doc, stale.map((s) => `scene@${s.deviceId}`),
         `Overwrite scene "${args.name}" on ${stale.map((s) => (s.note ? `${s.lamp} (${s.note})` : s.lamp)).join(', ')}.`);
       if (ask) return result(ask);
     }
-    return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c) => {
+    return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c, l) => {
       if (hasTimeline(args.doc) && !(await canPlayTimed(c))) throw new Error(TIMED_UNSUPPORTED);
-      await c.send('PUT', `/api/scenes/${enc(args.name)}`, await dropsStoredTimeline(c, args.name, args.doc));
+      await c.send('PUT', `/api/scenes/${enc(args.name)}`, await dropsStoredTimeline(c, args.name, args.doc, stored.get(l.deviceId)));
       return { name: args.name };
     }) });
   }));
@@ -243,7 +258,8 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     title: 'Capture the current state as a scene',
     description:
       'Save what a lamp shows right now (effect + tunes, image, colour, brightness; not power) as a scene. Replacing an ' +
-      `existing scene of that name first returns {needsConfirmation, summary, confirm}: show it and repeat with \`confirm\` only after the user agrees. ${NEEDS_SCENES}`,
+      `existing scene of that name first returns {needsConfirmation, summary, confirm}: show it and repeat with \`confirm\` only after the user agrees. ` +
+      `A scene with a timeline is never captured over: that fails at once (capture to a new name). ${NEEDS_SCENES}`,
     inputSchema: { lamp: lampArg, name: sceneName, confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   }, async (args) => guard(async () => {
@@ -251,6 +267,9 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     const refused = await ctx.registry.refusalFresh(l, SCENES);
     if (refused) return failure(`${l.name}: ${refused}`);
     const existing = await ctx.registry.call(l.deviceId, (c) => getScene(c, args.name)).catch(() => null);
+    if (existing && hasTimeline(existing)) {
+      return result({ lamp: l.name, deviceId: l.deviceId, ok: false, reason: 'scene has a timeline: capture to a new name' }, true);
+    }
     if (existing) {
       const ask = confirmContent(ctx, 'scene_capture', args, args.confirm, existing, [`scene@${l.deviceId}`],
         `Replace the scene "${args.name}" on ${l.name} with what the lamp shows now.`);
@@ -265,23 +284,24 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('scene_activate', {
     title: 'Activate a scene',
     description:
-      'Apply a saved scene on lamps (effect/image/colour/brightness). Several lamps start at one shared moment read from a ' +
-      "lamp's clock, so a timed scene runs in step; `clock: false` on a lamp means it has no time sync and started on arrival " +
-      '(still a success). `timed: true` means the scene runs a timeline. Power is left alone unless `on: true` switches the lamps on. ' +
+      'Apply a saved scene on lamps (effect/image/colour/brightness). Two or more lamps or swarms (a swarm counts once) start at one ' +
+      "shared moment read from a lamp's clock, so a timed scene runs in step; then `clock: false` on a lamp means it started on arrival " +
+      'instead (no time sync, or firmware older than 2.10; still a success). `timed: true` means the scene runs a timeline. ' +
+      'Power is left alone unless `on: true` switches the lamps on. ' +
       'Lamps in one swarm mirror it, so one member gets the request and the others report `viaSwarm`. ' +
       'Needs the `control` permission on AI keys. ' + PER_LAMP,
     inputSchema: { lamps: lampsArg, name: sceneName, on: z.boolean().optional().describe('true: also switch the lamps on; leave out to keep their power') },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ lamps, name, on }) => guard(async () => {
     let startAt: number | undefined;
+    let shared = false;
     const prepare = async (groups: FleetLamp[][]) => {
-      if (groups.length < 2) return;
-      startAt = await sharedStart(groups.map((g) => () => ctx.registry.call(g[0]!.deviceId, lampClock)));
+      shared = groups.length >= 2;
+      if (shared) startAt = await sharedStart(groups.map((g) => () => ctx.registry.call(g[0]!.deviceId, lampClock)));
     };
-    return result({ results: await swarmFanout(ctx, normLamps(lamps), CONTROL, async (c) => {
-      const { timed, clock } = await startScene(c, name, { startAt, on });
-      return { name, active: true, ...(timed !== undefined ? { timed } : {}), ...(startAt !== undefined && clock === false ? { clock: false } : {}) };
-    }, prepare) });
+    return result({ results: await swarmFanout(ctx, normLamps(lamps), CONTROL, async (c) => (
+      { name, active: true, ...startReport(await startScene(c, name, { startAt, on }), shared) }
+    ), prepare) });
   }));
 
   server.registerTool('scene_delete', {
@@ -384,17 +404,21 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
   }));
 }
 
-/** Targets whose existing scene differs from `doc` (scene_put only asks when something would change). */
-async function differing(ctx: ToolContext, targets: FleetLamp[], name: string, doc: SceneDoc): Promise<Array<{ lamp: string; deviceId: string; note?: string }>> {
+/** Targets whose existing scene differs from `doc` (scene_put only asks when something would change), and what was read. */
+async function differing(
+  ctx: ToolContext, targets: FleetLamp[], name: string, doc: SceneDoc,
+): Promise<{ stale: Array<{ lamp: string; deviceId: string; note?: string }>; stored: StoredScenes }> {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx, ids, READ, (c) => getScene(c, name).then((scene) => ({ scene })));
   const out: Array<{ lamp: string; deviceId: string; note?: string }> = [];
+  const stored: StoredScenes = new Map();
   for (const r of seen) {
+    if (r.ok) stored.set(r.deviceId, r.scene);
     if (!r.ok || !r.scene || sameDoc(r.scene, doc)) continue;
     const note = timelineNote(r.scene, doc);
     out.push({ lamp: r.lamp, deviceId: r.deviceId, ...(note ? { note } : {}) });
   }
-  return out;
+  return { stale: out, stored };
 }
 
 const imageToFile = (i: ImagePayload) => ({ w: i.w, h: i.h, ...(i.label ? { label: i.label } : {}), pixels: Buffer.from(i.pixels).toString('base64') });

@@ -23,7 +23,8 @@ export function timelineNote(stored: SceneDoc | null, next: SceneDoc): string | 
   if (!stored || !hasTimeline(stored)) return undefined;
   if (!hasTimeline(next)) {
     const n = cueList(stored).length;
-    return `removes its timeline (${n} ${n === 1 ? 'cue' : 'cues'})`;
+    if (n > 0) return `removes its timeline (${n} ${n === 1 ? 'cue' : 'cues'})`;
+    return stored.loop !== undefined ? `removes its timeline (loop of ${Number(stored.loop)} s)` : 'removes its timeline';
   }
   return stable(timelineOf(stored)) === stable(timelineOf(next)) ? undefined : 'replaces its timeline';
 }

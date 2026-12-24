@@ -20,7 +20,8 @@ describe('timeline helpers', () => {
     const two = { cues: [{ at: 1 }, { at: 2 }] };
     expect(timelineNote(two, { color: [1, 2, 3] })).toBe('removes its timeline (2 cues)');
     expect(timelineNote({ cues: [{ at: 1 }] }, {})).toBe('removes its timeline (1 cue)');
-    expect(timelineNote({ loop: 5 }, {})).toBe('removes its timeline (0 cues)');
+    expect(timelineNote({ loop: 5 }, {})).toBe('removes its timeline (loop of 5 s)');
+    expect(timelineNote({ loop: 5, cues: [{ at: 1 }] }, {})).toBe('removes its timeline (1 cue)');
     expect(timelineNote(two, { cues: [{ at: 5 }] })).toBe('replaces its timeline');
     expect(timelineNote({}, { color: [1, 1, 1] })).toBeUndefined();
     expect(timelineNote(null, two)).toBeUndefined();

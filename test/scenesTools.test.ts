@@ -129,6 +129,39 @@ describe('scene tools', () => {
       const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
       expect(a.state.activations[0]).toEqual({ name: 'show' });
       expect(b.state.activations[0]).toEqual({ name: 'show' });
+      expect(r.results.every((x: any) => x.ok && x.clock === false)).toBe(true);
+    });
+
+    it('older firmware without clock in its answer says clock: false when several start', async () => {
+      const { t } = await pair([true, true], { timedScenes: false });
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      expect(r.results.every((x: any) => x.ok && x.clock === false)).toBe(true);
+    });
+
+    it('two synced lamps share the start, an unsynced third says clock: false', async () => {
+      const { t, a, b } = await pair();
+      const c = await t.addFake({ deviceId: 'cccccccccccc', name: 'Gamma' });
+      c.state.scenes.set('show', {});
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta', 'Gamma'], name: 'show' });
+      const by = (n: string) => r.results.find((x: any) => x.lamp === n);
+      expect(typeof a.state.activations[0]!.startAt).toBe('number');
+      expect(b.state.activations[0]!.startAt).toBe(a.state.activations[0]!.startAt);
+      expect(by('Alpha')).not.toHaveProperty('clock');
+      expect(by('Beta')).not.toHaveProperty('clock');
+      expect(by('Gamma')).toMatchObject({ ok: true, clock: false });
+    });
+
+    it('one swarm and one lone lamp: two requests, one shared start', async () => {
+      const { t, a, b } = await pair([true, true], { swarmId: 's1' });
+      const c = await t.addFake({ deviceId: 'cccccccccccc', name: 'Gamma' });
+      c.state.ntp = { synced: true, now: NOW };
+      c.state.scenes.set('show', {});
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta', 'Gamma'], name: 'show' });
+      const swarm = [...a.state.activations, ...b.state.activations];
+      expect(swarm).toHaveLength(1);
+      expect(c.state.activations).toHaveLength(1);
+      expect(typeof c.state.activations[0]!.startAt).toBe('number');
+      expect(swarm[0]!.startAt).toBe(c.state.activations[0]!.startAt);
       expect(r.results.every((x: any) => x.ok && !('clock' in x))).toBe(true);
     });
 
@@ -332,6 +365,60 @@ describe('timed scenes', () => {
     expect(await t.call('scenes_list', { lamp: 'Old' })).toMatchObject({ timedScenes: false });
   });
 
+  it('a timeline the confirmation step did not see is kept', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', structuredClone(TIMED));
+    let failed = false;
+    (a.state as any).override = (req: any, res: any, path: string) => {
+      if (failed || req.method !== 'GET' || path !== '/api/scenes/show') return false;
+      failed = true;
+      res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('busy');
+      return true;
+    };
+    const r = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { color: [1, 2, 3] } });
+    expect(r.needsConfirmation).toBeUndefined();
+    expect(r.results[0]).toMatchObject({ ok: false, reason: 'its scene has a timeline: run again to confirm' });
+    expect(a.state.scenes.get('show')).toEqual(TIMED);
+    expect(reqs(a, 'PUT', /scenes/)).toBe(0);
+  });
+
+  it('the confirmed write uses what the confirmation step read', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', structuredClone(TIMED));
+    const ask = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { color: [1, 2, 3] } });
+    const before = reqs(a, 'GET', /^\/api\/scenes\/show$/);
+    await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { color: [1, 2, 3] }, confirm: ask.confirm });
+    expect(reqs(a, 'GET', /^\/api\/scenes\/show$/) - before).toBe(1);
+    expect(a.state.scenes.get('show')).toEqual({ color: [1, 2, 3] });
+  });
+
+  it('scenes_list leaves timedScenes out when the lamp cannot be asked', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', {});
+    (a.state as any).override = (req: any, res: any, path: string) => {
+      if (req.method !== 'GET' || path !== '/api') return false;
+      res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('busy');
+      return true;
+    };
+    const l = await t.call('scenes_list', { lamp: 'Alpha' });
+    expect(l).toMatchObject({ ok: true, count: 1 });
+    expect(l).not.toHaveProperty('timedScenes');
+  });
+
+  it('scene_capture onto a timed scene fails before any confirmation', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', structuredClone(TIMED));
+    const r = await t.call('scene_capture', { lamp: 'Alpha', name: 'show' });
+    expect(r).toMatchObject({ lamp: 'Alpha', ok: false, reason: 'scene has a timeline: capture to a new name' });
+    expect(r.needsConfirmation).toBeUndefined();
+    expect(reqs(a, 'POST', /capture$/)).toBe(0);
+    expect(a.state.scenes.get('show')).toEqual(TIMED);
+  });
+
   it("passes the lamp's own refusal on", async () => {
     const t = await harness();
     const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
@@ -431,6 +518,61 @@ describe('copying timed scenes', () => {
     const done = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta', confirm: ask.confirm });
     expect(done.results[0]).toMatchObject({ ok: true });
     expect(b.state.scenes.get('show')).toEqual({ color: [1, 2, 3] });
+  });
+
+  it('a copy keeps a timeline the confirmation step did not see', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha', grid: GRID });
+    a.state.scenes.set('show', { color: [1, 2, 3] });
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    const stored = { color: [9, 9, 9], loop: 30, cues: [{ at: 5, color: [0, 0, 9] }] };
+    b.state.scenes.set('show', structuredClone(stored));
+    let failed = false;
+    (b.state as any).override = (req: any, res: any, path: string) => {
+      if (failed || req.method !== 'GET' || path !== '/api/scenes/show') return false;
+      failed = true;
+      res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('busy');
+      return true;
+    };
+    const r = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(r.needsConfirmation).toBeUndefined();
+    expect(r.results[0]).toMatchObject({ ok: false, reason: 'its scene has a timeline: run again to confirm' });
+    expect(b.state.scenes.get('show')).toEqual(stored);
+    expect(reqs(b, 'PUT', /scenes/)).toBe(0);
+  });
+
+  it('a lamp that will refuse a timed scene is not named as an overwrite', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const old = await target(t, 'cccccccccccc', 'Old', { timedScenes: false });
+    old.state.scenes.set('show', { color: [1, 1, 1] });
+    const r = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Old' });
+    expect(r.needsConfirmation).toBeUndefined();
+    expect(r.results[0]).toMatchObject({ ok: false, reason: TIMED_UNSUPPORTED });
+    expect(old.state.scenes.get('show')).toEqual({ color: [1, 1, 1] });
+  });
+
+  it('a different cue-only script on the target is named in the confirmation', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    b.state.effects.set('calm', '// other\nfunction shade() {}');
+    const ask = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(ask).toMatchObject({ needsConfirmation: true, summary: expect.stringContaining('script "calm" on Beta') });
+    expect(ask.summary).not.toContain('script "blaze"');
+    expect(b.state.effects.get('calm')).toBe('// other\nfunction shade() {}');
+  });
+
+  it('a repeat copy with a cue image for another grid asks nothing', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const g = await t.addFake({ deviceId: 'gggggggggggg', name: 'Grid3', grid: { w: 3, h: 3 } });
+    const first = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Grid3' });
+    expect(first.results[0]).toMatchObject({ ok: true, warning: expect.stringContaining('cue at 20 s: image not copied') });
+    const again = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Grid3' });
+    expect(again.needsConfirmation).toBeUndefined();
+    expect(again.results[0]).toMatchObject({ ok: true });
+    expect(g.state.images.size).toBe(0);
   });
 
   it('a timed scene is not copied to a lamp that cannot play it', async () => {
