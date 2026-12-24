@@ -39,15 +39,19 @@ export async function fanout<T extends object>(
  * one is tried (a member that failed before one succeeded is reached via the swarm too); members
  * whose access refuses `need` are skipped. Lamps outside a swarm (or whose membership we can't
  * read) get their own request. Target order is kept.
+ * `prepare`, when given, runs once after grouping (each group: its members allowed for `need`, groups
+ * without one left out) and before any request.
  */
 export async function swarmFanout<T extends object>(
   ctx: ToolContext, lamps: string[] | 'all', need: Need,
   fn: (c: LampClient, l: FleetLamp) => Promise<T>,
+  prepare?: (groups: FleetLamp[][]) => Promise<void>,
 ): Promise<LampResult<T>[]> {
   const targets = ctx.registry.resolveTargets(lamps);
   const { lamps: fresh, unknown } = await refreshSwarms(ctx, targets);
   const grouped = fresh.map((l) => (unknown.has(l.deviceId) ? { ...l, swarmId: null } : l));
   const out = new Map<string, LampResult<T>>();
+  const groups: FleetLamp[][] = [];
   await Promise.all([...swarmGroups(ctx, grouped).values()].map(async (members) => {
     const allowed: FleetLamp[] = [];
     for (const l of members) {
@@ -55,6 +59,10 @@ export async function swarmFanout<T extends object>(
       if (refused) out.set(l.deviceId, { lamp: l.name, deviceId: l.deviceId, ok: false, skipped: true, reason: refused });
       else allowed.push(l);
     }
+    if (allowed.length) groups.push(allowed);
+  }));
+  await prepare?.(groups);
+  await Promise.all(groups.map(async (allowed) => {
     for (let i = 0; i < allowed.length; i++) {
       const l = allowed[i]!;
       try {

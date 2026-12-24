@@ -13,6 +13,7 @@ import { confirmContent, digest, stable } from './confirm';
 import { explain, failure, guard, lampArg, lampsArg, normLamps, result, type ToolContext } from './context';
 import { fanout, single, swarmFanout } from './fanout';
 import { fetchImage, gridOf } from './images';
+import { lampClock, sharedStart, startScene } from '../lamp/start';
 import { canPlayTimed, hasTimeline, looks, mentionsTimeline, TIMED_UNSUPPORTED, timelineNote } from '../lamp/timeline';
 
 const READ: Need = { minRole: 'user' };
@@ -264,14 +265,24 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('scene_activate', {
     title: 'Activate a scene',
     description:
-      'Apply a saved scene on lamps (effect/image/colour/brightness; power is left as is). Lamps in one swarm mirror it, ' +
-      'so one member gets the request and the others report `viaSwarm`. Needs the `control` permission on AI keys. ' + PER_LAMP,
-    inputSchema: { lamps: lampsArg, name: sceneName },
+      'Apply a saved scene on lamps (effect/image/colour/brightness). Several lamps start at one shared moment read from a ' +
+      "lamp's clock, so a timed scene runs in step; `clock: false` on a lamp means it has no time sync and started on arrival " +
+      '(still a success). `timed: true` means the scene runs a timeline. Power is left alone unless `on: true` switches the lamps on. ' +
+      'Lamps in one swarm mirror it, so one member gets the request and the others report `viaSwarm`. ' +
+      'Needs the `control` permission on AI keys. ' + PER_LAMP,
+    inputSchema: { lamps: lampsArg, name: sceneName, on: z.boolean().optional().describe('true: also switch the lamps on; leave out to keep their power') },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  }, async ({ lamps, name }) => guard(async () => result({ results: await swarmFanout(ctx, normLamps(lamps), CONTROL, async (c) => {
-    const r = await c.send<{ scene?: SceneDoc }>('POST', `/api/scenes/${enc(name)}/activate`);
-    return { name, active: true, ...(r?.scene ? { scene: r.scene } : {}) };
-  }) })));
+  }, async ({ lamps, name, on }) => guard(async () => {
+    let startAt: number | undefined;
+    const prepare = async (groups: FleetLamp[][]) => {
+      if (groups.length < 2) return;
+      startAt = await sharedStart(groups.map((g) => () => ctx.registry.call(g[0]!.deviceId, lampClock)));
+    };
+    return result({ results: await swarmFanout(ctx, normLamps(lamps), CONTROL, async (c) => {
+      const { timed, clock } = await startScene(c, name, { startAt, on });
+      return { name, active: true, ...(timed !== undefined ? { timed } : {}), ...(startAt !== undefined && clock === false ? { clock: false } : {}) };
+    }, prepare) });
+  }));
 
   server.registerTool('scene_delete', {
     title: 'Delete a scene',

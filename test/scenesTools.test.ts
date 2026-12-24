@@ -87,6 +87,78 @@ describe('scene tools', () => {
     expect(r.results.every((x: any) => x.ok)).toBe(true);
   });
 
+  describe('shared start', () => {
+    const NOW = 1_798_000_000_000;
+    const pair = async (ntp: [boolean, boolean] = [true, true], extra: Record<string, unknown> = {}) => {
+      const t = await harness();
+      const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha', ...extra });
+      const b = await t.addFake({ deviceId: 'bbbbbbbbbbbb', name: 'Beta', ...extra });
+      a.state.ntp = { synced: ntp[0], now: ntp[0] ? NOW : null };
+      b.state.ntp = { synced: ntp[1], now: ntp[1] ? NOW : null };
+      for (const l of [a, b]) l.state.scenes.set('show', {});
+      return { t, a, b };
+    };
+
+    it('two lamps get one shared start', async () => {
+      const { t, a, b } = await pair();
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      const s = a.state.activations[0]!.startAt!;
+      expect(s).toBe(b.state.activations[0]!.startAt);
+      expect(s).toBeGreaterThanOrEqual(NOW + 1000);
+      expect(s).toBeLessThanOrEqual(NOW + 3000);
+      expect(r.results.every((x: any) => x.ok && !('clock' in x))).toBe(true);
+    });
+
+    it('one lamp starts at once', async () => {
+      const { t, a } = await pair();
+      await t.call('scene_activate', { lamps: 'Alpha', name: 'show' });
+      expect(a.state.activations[0]).toEqual({ name: 'show' });
+    });
+
+    it('a lamp without a clock still starts and says so', async () => {
+      const { t } = await pair([true, false]);
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      const by = (n: string) => r.results.find((x: any) => x.lamp === n);
+      expect(by('Alpha')).toMatchObject({ ok: true });
+      expect(by('Alpha')).not.toHaveProperty('clock');
+      expect(by('Beta')).toMatchObject({ ok: true, clock: false });
+    });
+
+    it('nobody has a clock', async () => {
+      const { t, a, b } = await pair([false, false]);
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      expect(a.state.activations[0]).toEqual({ name: 'show' });
+      expect(b.state.activations[0]).toEqual({ name: 'show' });
+      expect(r.results.every((x: any) => x.ok && !('clock' in x))).toBe(true);
+    });
+
+    it('on switches the lamps on', async () => {
+      const { t, a, b } = await pair();
+      a.state.on = false; b.state.on = false;
+      await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      expect([a.state.on, b.state.on]).toEqual([false, false]);
+      await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show', on: true });
+      expect([a.state.on, b.state.on]).toEqual([true, true]);
+      expect(a.state.activations[1]).toMatchObject({ on: true });
+      expect(b.state.activations[1]).toMatchObject({ on: true });
+    });
+
+    it('one swarm is one request', async () => {
+      const { t, a, b } = await pair([true, true], { swarmId: 's1' });
+      const r = await t.call('scene_activate', { lamps: ['Alpha', 'Beta'], name: 'show' });
+      expect(a.state.activations.length + b.state.activations.length).toBe(1);
+      expect([...a.state.activations, ...b.state.activations][0]).toEqual({ name: 'show' });
+      expect(r.results.filter((x: any) => x.viaSwarm)).toHaveLength(1);
+    });
+
+    it('results say whether a run is timed', async () => {
+      const { t, a } = await pair();
+      a.state.scenes.set('show', { cues: [{ at: 5, color: [1, 2, 3] }] });
+      const r = await t.call('scene_activate', { lamps: 'Alpha', name: 'show' });
+      expect(r.results[0]).toMatchObject({ ok: true, timed: true });
+    });
+  });
+
   it('scene_put: validates, asks before overwriting, binds the document', async () => {
     const t = await harness();
     const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
