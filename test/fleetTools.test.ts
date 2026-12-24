@@ -19,7 +19,7 @@ describe('tool list', () => {
       'lamp_add_shared', 'lamp_brightness', 'lamp_color', 'lamp_forget', 'lamp_form_prompt', 'lamp_info', 'lamp_mode', 'lamp_play',
       'lamp_power', 'lamp_rename', 'lamp_state', 'lamps_discover', 'lamps_list',
       'library_list', 'library_push_effect', 'library_push_image', 'library_push_scene', 'library_save_effect', 'library_save_image',
-      'library_save_scene', 'scene_activate', 'scene_capture', 'scene_copy', 'scene_delete', 'scene_get', 'scene_put', 'scenes_list',
+      'library_save_scene', 'play_delete', 'play_put', 'plays_list', 'scene_activate', 'scene_capture', 'scene_copy', 'scene_delete', 'scene_get', 'scene_put', 'scenes_list',
       'stream_start', 'stream_stop', 'streams_list', 'swarms_list',
     ]);
     for (const tool of tools) {

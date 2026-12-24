@@ -7,6 +7,7 @@ import { registerFleetTools } from './tools/fleet';
 import { registerImagesTools } from './tools/images';
 import { registerOtaTools } from './tools/ota';
 import { registerScenesTools } from './tools/scenes';
+import { registerPlaysTools } from './tools/plays';
 import { registerStreamTools } from './tools/stream';
 import { registerSwarmTools } from './tools/swarm';
 
@@ -38,6 +39,7 @@ export function buildServer(ctx: ToolContext, opts: { guidance?: boolean } = {})
   registerEffectsTools(server, ctx);
   registerImagesTools(server, ctx);
   registerScenesTools(server, ctx);
+  registerPlaysTools(server, ctx);
   registerStreamTools(server, ctx);
   registerOtaTools(server, ctx);
   return server;
