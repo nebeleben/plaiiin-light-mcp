@@ -13,6 +13,7 @@ import { confirmContent, digest, stable } from './confirm';
 import { explain, failure, guard, lampArg, lampsArg, normLamps, result, type ToolContext } from './context';
 import { fanout, single, swarmFanout } from './fanout';
 import { fetchImage, gridOf } from './images';
+import { canPlayTimed, hasTimeline, mentionsTimeline, TIMED_UNSUPPORTED, timelineNote } from '../lamp/timeline';
 
 const READ: Need = { minRole: 'user' };
 /** Write / delete / capture scenes. */
@@ -26,9 +27,10 @@ const CONFIRM_NOTE =
   'If a target already has a scene of that name (or, for a copy, a different script of the script\'s name), the first call ' +
   'returns {needsConfirmation, summary, confirm}: show the summary to the user and repeat the call with `confirm` only after they agree.';
 
-const sceneName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/, '1–32 letters, digits, _ or -').describe('Scene name (1–32 letters, digits, _ or -)');
+export const sceneName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/, '1–32 letters, digits, _ or -').describe('Scene name (1–32 letters, digits, _ or -)');
 const confirmArg = z.string().optional().describe('Token from a previous needsConfirmation answer');
-const sceneDoc = z.object({
+/** What a scene or a cue shows; the fields are the same, every one optional. */
+const lookShape = {
   on: z.boolean().optional().describe('Power. Leave out: a scene does not change power (only set it for a deliberate "good night"/"wake up" scene)'),
   mode: z.enum(['stream', 'api', 'js', 'frame']).optional(),
   script: z.string().min(1).optional().describe('Effect name (implies js mode); must exist on the lamp'),
@@ -36,6 +38,17 @@ const sceneDoc = z.object({
   image: z.string().min(1).optional().describe('Saved image id (implies frame mode); ids are per lamp'),
   color: z.array(z.number().int().min(0).max(255)).length(3).optional().describe('[r, g, b] with 0–255 each'),
   brightness: z.number().int().min(0).max(255).optional(),
+};
+const cue = z.object({
+  at: z.number().gt(0).max(86400).describe('Seconds after the scene starts; cues must rise (above 0, at most 86400)'),
+  fade: z.number().min(0).max(3600).optional().describe('Seconds to glide from the previous look into this one (0–3600)'),
+  ...lookShape,
+}).strict();
+const sceneDoc = z.object({
+  ...lookShape,
+  fade: z.number().min(0).max(3600).optional().describe('Seconds to glide back to the start look at each repeat (0–3600); needs `loop`'),
+  loop: z.number().min(1).max(3600).optional().describe('Seconds after which the timeline starts over (1–3600)'),
+  cues: z.array(cue).max(16).optional().describe('Timeline: up to 16 looks, each at a rising time in seconds; `[]` removes a stored timeline'),
 }).strict().describe('Scene document; every field optional, an absent field means "leave as is"');
 
 const enc = (n: string) => encodeURIComponent(n);
@@ -45,7 +58,7 @@ const ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, o
 interface Bundle { scene: SceneDoc; script?: ScriptPayload; image?: ImagePayload }
 
 /** The scene on a lamp, or null when it has none of that name. */
-async function getScene(c: LampClient, name: string): Promise<SceneDoc | null> {
+export async function getScene(c: LampClient, name: string): Promise<SceneDoc | null> {
   try {
     return await c.get<SceneDoc>(`/api/scenes/${enc(name)}`);
   } catch (e) {
@@ -137,14 +150,14 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
 
   server.registerTool('scenes_list', {
     title: 'List scenes',
-    description: 'List the scenes saved on a lamp (name and document; up to 32) and which one is active (`active`, null when the lamp no longer shows it). Read-only.',
+    description: 'List the scenes saved on a lamp (name and document; up to 32), which one is active (`active`, null when the lamp no longer shows it) and whether the lamp can play timed scenes (`timedScenes`). Read-only.',
     inputSchema: { lamp: lampArg },
     annotations: ro,
   }, async ({ lamp }) => guard(() => single(ctx, lamp, READ, async (c) => {
     const r = await c.get<{ scenes?: Array<{ name: string; scene: SceneDoc }> }>('/api/scenes');
     const st = await c.get<{ scene?: string | null }>('/api/state').catch(() => undefined);
     const scenes = r.scenes ?? [];
-    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null };
+    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null, timedScenes: await canPlayTimed(c) };
   })));
 
   server.registerTool('scene_get', {
@@ -163,7 +176,11 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     description:
       'Create or overwrite a scene on lamps from a document (`script` must exist on the lamp, `image` is a saved image id ' +
       'of that lamp; a scene does not change power unless `on` is given explicitly). Up to 32 scenes per lamp (more fails ' +
-      `with "scene store full"). ${CONFIRM_NOTE} ${NEEDS_SCENES} ${PER_LAMP}`,
+      'with "scene store full"). A timed scene adds `cues` (looks at rising times), `loop` and `fade`, e.g. ' +
+      '`{"color":[255,80,0],"loop":60,"fade":2,"cues":[{"at":10,"fade":3,"color":[0,120,255]}]}`; the lamp must report ' +
+      '`timedScenes` (see scenes_list). To change a timed scene read it with scene_get, change it and write the whole document ' +
+      'back: a document without cues, loop and fade removes a stored timeline. ' +
+      `${CONFIRM_NOTE} ${NEEDS_SCENES} ${PER_LAMP}`,
     inputSchema: { lamps: lampsArg, name: sceneName, doc: sceneDoc, confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args) => guard(async () => {
@@ -171,11 +188,14 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     const stale = await differing(ctx, targets, args.name, args.doc);
     if (stale.length) {
       const ask = confirmContent(ctx, 'scene_put', args, args.confirm, args.doc, stale.map((s) => `scene@${s.deviceId}`),
-        `Overwrite scene "${args.name}" on ${stale.map((s) => s.lamp).join(', ')}.`);
+        `Overwrite scene "${args.name}" on ${stale.map((s) => (s.note ? `${s.lamp} (${s.note})` : s.lamp)).join(', ')}.`);
       if (ask) return result(ask);
     }
     return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c) => {
-      await c.send('PUT', `/api/scenes/${enc(args.name)}`, args.doc);
+      if (hasTimeline(args.doc) && !(await canPlayTimed(c))) throw new Error(TIMED_UNSUPPORTED);
+      // a document that says nothing of the timeline would keep the stored one: an explicit empty `cues` removes it
+      const stored = mentionsTimeline(args.doc) ? null : await getScene(c, args.name);
+      await c.send('PUT', `/api/scenes/${enc(args.name)}`, stored && hasTimeline(stored) ? { ...args.doc, cues: [] } : args.doc);
       return { name: args.name };
     }) });
   }));
@@ -313,10 +333,16 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
 }
 
 /** Targets whose existing scene differs from `doc` (scene_put only asks when something would change). */
-async function differing(ctx: ToolContext, targets: FleetLamp[], name: string, doc: object): Promise<Array<{ lamp: string; deviceId: string }>> {
+async function differing(ctx: ToolContext, targets: FleetLamp[], name: string, doc: SceneDoc): Promise<Array<{ lamp: string; deviceId: string; note?: string }>> {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx, ids, READ, (c) => getScene(c, name).then((scene) => ({ scene })));
-  return seen.filter((r) => r.ok && r.scene && !sameDoc(r.scene, doc)).map((r) => ({ lamp: r.lamp, deviceId: r.deviceId }));
+  const out: Array<{ lamp: string; deviceId: string; note?: string }> = [];
+  for (const r of seen) {
+    if (!r.ok || !r.scene || sameDoc(r.scene, doc)) continue;
+    const note = timelineNote(r.scene, doc);
+    out.push({ lamp: r.lamp, deviceId: r.deviceId, ...(note ? { note } : {}) });
+  }
+  return out;
 }
 
 /** Library file: `{scene, script?: {name, source?, params?}, image?: {w, h, label?, pixels: base64}}`. */

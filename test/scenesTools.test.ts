@@ -203,3 +203,88 @@ describe('scene tools', () => {
     void b;
   });
 });
+
+describe('timed scenes', () => {
+  const TIMED = { color: [255, 80, 0], brightness: 120, loop: 60, fade: 2,
+    cues: [{ at: 10, fade: 3, color: [0, 120, 255] }, { at: 30, script: 'blaze', params: { speed: 2 } }] };
+  const bodies = (a: { state: { override?: unknown } }, out: string[]) => {
+    (a.state as any).override = (req: any, _res: any, path: string, body: Buffer) => {
+      if (req.method === 'PUT' && /^\/api\/scenes\//.test(path)) out.push(body.toString());
+      return false;
+    };
+  };
+
+  it('writes and reads a timed scene whole', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.effects.set('blaze', SRC);
+    expect((await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: TIMED })).results[0]).toMatchObject({ ok: true });
+    expect((await t.call('scene_get', { lamp: 'Alpha', name: 'show' })).scene).toEqual(TIMED);
+    expect(await t.call('scenes_list', { lamp: 'Alpha' })).toMatchObject({ timedScenes: true });
+  });
+
+  it('a plain document over a timed scene removes the timeline and says so', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', structuredClone(TIMED));
+    const ask = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { color: [1, 2, 3] } });
+    expect(ask).toMatchObject({ needsConfirmation: true, summary: expect.stringContaining('removes its timeline (2 cues)') });
+    await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { color: [1, 2, 3] }, confirm: ask.confirm });
+    expect(a.state.scenes.get('show')).toEqual({ color: [1, 2, 3] });
+  });
+
+  it('a new timeline over an old one is announced', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', structuredClone(TIMED));
+    const doc = { ...TIMED, cues: [{ at: 5, color: [1, 1, 1] }] };
+    const ask = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc });
+    expect(ask).toMatchObject({ needsConfirmation: true, summary: expect.stringContaining('Alpha (replaces its timeline)') });
+    await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc, confirm: ask.confirm });
+    expect(a.state.scenes.get('show')).toEqual(doc);
+  });
+
+  it('leaves a lamp that cannot play timed scenes alone', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    const old = await t.addFake({ deviceId: 'bbbbbbbbbbbb', name: 'Old', timedScenes: false });
+    const r = await t.call('scene_put', { lamps: ['Alpha', 'Old'], name: 'show', doc: { loop: 10, cues: [{ at: 1, color: [1, 2, 3] }] } });
+    expect(r.results.find((x: any) => x.lamp === 'Alpha')).toMatchObject({ ok: true });
+    expect(r.results.find((x: any) => x.lamp === 'Old')).toMatchObject({ ok: false, reason: 'this lamp cannot play timed scenes with its current firmware' });
+    expect(a.state.scenes.has('show')).toBe(true);
+    expect(old.state.scenes.has('show')).toBe(false);
+    expect(reqs(old, 'PUT', /scenes/)).toBe(0);
+    expect(await t.call('scenes_list', { lamp: 'Old' })).toMatchObject({ timedScenes: false });
+  });
+
+  it("passes the lamp's own refusal on", async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    const r = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc: { cues: [{ at: 20 }, { at: 10 }] } });
+    expect(r.results[0]).toMatchObject({ ok: false, reason: expect.stringContaining('cue times must rise') });
+    expect(a.state.scenes.has('show')).toBe(false);
+  });
+
+  it('refuses shapes the lamp would refuse', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    const many = Array.from({ length: 17 }, (_, i) => ({ at: i + 1 }));
+    for (const doc of [{ cues: many }, { cues: [{ at: 0 }] }, { loop: 0 }, { fade: 3601 }, { cues: [{ at: 1, bogus: 1 }] }]) {
+      const r = await t.client.callTool({ name: 'scene_put', arguments: { lamps: 'Alpha', name: 'x', doc } });
+      expect(r.isError, JSON.stringify(doc)).toBe(true);
+    }
+    expect(reqs(a, 'PUT', /scenes/)).toBe(0);
+  });
+
+  it('a plain scene over a plain scene sends no cues field', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('mood', { color: [1, 1, 1] });
+    const sent: string[] = [];
+    bodies(a, sent);
+    const ask = await t.call('scene_put', { lamps: 'Alpha', name: 'mood', doc: { color: [2, 2, 2] } });
+    await t.call('scene_put', { lamps: 'Alpha', name: 'mood', doc: { color: [2, 2, 2] }, confirm: ask.confirm });
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(sent[0]!)).toEqual({ color: [2, 2, 2] });
+  });
+});
