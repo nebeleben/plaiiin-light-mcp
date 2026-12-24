@@ -135,4 +135,153 @@ describe('play tools', () => {
     await t.call('plays_list');
     expect([a, b].map((f) => f.state.requests.length)).toEqual(before);
   });
+
+  describe('play_start', () => {
+    const NOW = 1_798_000_000_000;
+    async function trio(t: Harness, opts: { synced?: [boolean, boolean] } = {}) {
+      const { a, b } = await fleet(t);
+      const c = await t.addFake({ deviceId: 'cccccccccccc', name: 'Gamma' });
+      b.state.scenes.set('Movie', { brightness: 50 });
+      const sy = opts.synced ?? [true, true];
+      a.state.ntp = { synced: sy[0], now: sy[0] ? NOW : null };
+      b.state.ntp = { synced: sy[1], now: sy[1] ? NOW : null };
+      a.state.on = false; b.state.on = false; c.state.on = true;
+      return { a, b, c };
+    }
+    const put = (t: Harness, entries: unknown[]) => t.call('play_put', { name: 'P', entries });
+
+    it('starts scenes together and switches off', async () => {
+      const t = await harness();
+      const { a, b, c } = await trio(t);
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.play).toBe('P');
+      expect(r.results).toHaveLength(3);
+      expect(r.results.every((x: any) => x.ok === true)).toBe(true);
+      expect(r.results[0]).toMatchObject({ target: { lamp: 'Alpha', deviceId: 'aaaaaaaaaaaa' }, scene: 'Movie', lamp: 'Alpha' });
+      expect(r.results[2]).toMatchObject({ off: true, lamp: 'Gamma' });
+      expect(a.state.activations).toHaveLength(1);
+      expect(typeof a.state.activations[0]!.startAt).toBe('number');
+      expect(a.state.activations[0]).toEqual(b.state.activations[0]);
+      expect(a.state.activations[0]!.on).toBe(true);
+      expect(a.state.on).toBe(true);
+      expect(b.state.on).toBe(true);
+      expect(c.state.on).toBe(false);
+    });
+
+    it('a single scene entry starts at once', async () => {
+      const t = await harness();
+      const { a } = await trio(t);
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0].ok).toBe(true);
+      expect(a.state.activations[0]!.startAt).toBeUndefined();
+    });
+
+    it('a lamp without a clock starts on arrival', async () => {
+      const t = await harness();
+      const { a, b } = await trio(t, { synced: [true, false] });
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[1]).toMatchObject({ ok: true, clock: false });
+      expect(r.results[0].clock).toBeUndefined();
+      expect(a.state.activations).toHaveLength(1);
+      expect(b.state.activations).toHaveLength(1);
+    });
+
+    it('a missing scene fails that entry only', async () => {
+      const t = await harness();
+      const { a } = await trio(t);
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Gamma', scene: 'Movie' }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[1]).toMatchObject({ ok: false, reason: 'scene missing on lamp' });
+      expect(r.results[0].ok).toBe(true);
+      expect(a.state.activations).toHaveLength(1);
+    });
+
+    it('a forgotten lamp fails that entry only', async () => {
+      const t = await harness();
+      const { c } = await trio(t);
+      await put(t, [{ lamp: 'Beta', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      await t.call('lamp_forget', { lamp: 'Beta', confirm: (await t.call('lamp_forget', { lamp: 'Beta' })).confirm });
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0]).toMatchObject({ ok: false, reason: 'lamp not known to this assistant' });
+      expect(r.results[1].ok).toBe(true);
+      expect(c.state.on).toBe(false);
+    });
+
+    it('an unreachable lamp fails that entry only', async () => {
+      const t = await harness();
+      const { a, b, c } = await trio(t);
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      await b.close();
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[1].ok).toBe(false);
+      expect(typeof r.results[1].reason).toBe('string');
+      expect(r.results[1].reason.length).toBeGreaterThan(0);
+      expect(r.results[0].ok).toBe(true);
+      expect(r.results[2].ok).toBe(true);
+      expect(a.state.activations).toHaveLength(1);
+      expect(c.state.on).toBe(false);
+    });
+
+    it('a swarm entry is one request, with a fallback', async () => {
+      const t = await harness();
+      const x = await t.addFake({ deviceId: 'xxxxxxxxxxxx', name: 'Xray', swarmId: 's1' });
+      const y = await t.addFake({ deviceId: 'yyyyyyyyyyyy', name: 'Yankee', swarmId: 's1' });
+      x.state.scenes.set('Cozy', {}); y.state.scenes.set('Cozy', {});
+      await t.call('play_put', { name: 'S', entries: [{ swarm: 's1', scene: 'Cozy' }] });
+      const r = await t.call('play_start', { name: 'S' });
+      expect(r.results).toHaveLength(1);
+      expect(r.results[0]).toMatchObject({ target: { swarm: 's1' }, scene: 'Cozy', ok: true, lamp: 'Xray' });
+      expect(x.state.activations).toHaveLength(1);
+      expect(y.state.activations).toHaveLength(0);
+      await x.close();
+      const r2 = await t.call('play_start', { name: 'S' });
+      expect(r2.results[0]).toMatchObject({ ok: true, lamp: 'Yankee' });
+      expect(y.state.activations).toHaveLength(1);
+    });
+
+    it('a swarm nobody is in fails', async () => {
+      const t = await harness();
+      await trio(t);
+      await put(t, [{ swarm: 's9', scene: 'Movie' }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0]).toMatchObject({ target: { swarm: 's9' }, ok: false, reason: 'swarm has no known member' });
+    });
+
+    it('needs control', async () => {
+      const t = await harness();
+      const ai = await t.addFake({ deviceId: 'dddddddddddd', name: 'Delta', role: 'ai', perms: ['scenes'] });
+      ai.state.scenes.set('Movie', {});
+      await put(t, [{ lamp: 'Delta', scene: 'Movie' }]);
+      const before = ai.state.requests.length;
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0].ok).toBe(false);
+      expect(r.results[0].reason).toMatch(/control/);
+      expect(ai.state.activations).toHaveLength(0);
+      expect(ai.state.requests.slice(before).filter((q) => q.method !== 'GET')).toEqual([]);
+    });
+
+    it('writes nothing to a lamp', async () => {
+      const t = await harness();
+      const { a, b, c } = await trio(t);
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      const marks = [a, b, c].map((f) => f.state.requests.length);
+      await t.call('play_start', { name: 'P' });
+      [a, b, c].forEach((f, i) => {
+        for (const q of f.state.requests.slice(marks[i])) {
+          if (q.method === 'GET') continue;
+          expect(q.method).toBe('POST');
+          expect(q.path).toMatch(/^\/api\/(scenes\/[\w-]+\/activate|power)$/);
+        }
+      });
+    });
+
+    it('an unknown Play is refused', async () => {
+      const t = await harness();
+      await trio(t);
+      expect(await t.call('play_start', { name: 'x' })).toMatchObject({ ok: false, reason: 'no Play "x"' });
+    });
+  });
 });
