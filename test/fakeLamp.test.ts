@@ -84,3 +84,67 @@ describe('fake lamp permission table (sharing-api.md)', () => {
     if (r.text) expect(res.text).toBe(r.text);
   });
 });
+
+describe('fake lamp speaks firmware 2.10', () => {
+  let lamp: FakeLamp | undefined;
+  afterEach(async () => { await lamp?.close(); lamp = undefined; });
+  const get = async (l: FakeLamp, method: string, path: string, body?: unknown) =>
+    call(l.port, l.token, { role: 'admin', method, path, body, status: 0 });
+  const parse = (r: { text: string }) => JSON.parse(r.text);
+
+  it('reports timedScenes and the clock', async () => {
+    lamp = await startFakeLamp({ deviceId: 'aa', name: 'A' });
+    expect(parse(await get(lamp, 'GET', '/api')).timedScenes).toBe(true);
+    const ntp = parse(await get(lamp, 'GET', '/api/ntp'));
+    expect(ntp).toMatchObject({ synced: false, now: null });
+    lamp.state.ntp = { synced: true, now: 1798000000000 };
+    expect(parse(await get(lamp, 'GET', '/api/ntp'))).toMatchObject({ synced: true, now: 1798000000000 });
+    const old = await startFakeLamp({ deviceId: 'bb', name: 'B', timedScenes: false });
+    try { expect('timedScenes' in parse(await get(old, 'GET', '/api'))).toBe(false); } finally { await old.close(); }
+  });
+
+  it('keeps a stored timeline unless told otherwise', async () => {
+    lamp = await startFakeLamp({ deviceId: 'aa', name: 'A' });
+    const cues = [{ at: 10, color: [0, 0, 255] }];
+    await get(lamp, 'PUT', '/api/scenes/s', { color: [1, 2, 3], loop: 60, cues });
+    await get(lamp, 'PUT', '/api/scenes/s', { color: [9, 9, 9] });
+    expect(lamp.state.scenes.get('s')).toEqual({ color: [9, 9, 9], loop: 60, cues });
+    await get(lamp, 'PUT', '/api/scenes/s', { color: [9, 9, 9], cues: [] });
+    expect(lamp.state.scenes.get('s')).toEqual({ color: [9, 9, 9] });
+  });
+
+  it('refuses cue times that do not rise', async () => {
+    lamp = await startFakeLamp({ deviceId: 'aa', name: 'A' });
+    const r = await get(lamp, 'PUT', '/api/scenes/s', { cues: [{ at: 20 }, { at: 10 }] });
+    expect(r.status).toBe(400);
+    expect(parse(r).error).toBe('cue times must rise');
+    expect(lamp.state.scenes.has('s')).toBe(false);
+  });
+
+  it('refuses a capture onto a timed scene', async () => {
+    lamp = await startFakeLamp({ deviceId: 'aa', name: 'A' });
+    const doc = { color: [1, 2, 3], cues: [{ at: 10, color: [0, 0, 255] }] };
+    lamp.state.scenes.set('s', doc);
+    const r = await get(lamp, 'POST', '/api/scenes/s/capture');
+    expect(r.status).toBe(409);
+    expect(r.text).toBe('scene has a timeline: capture to a new name');
+    expect(lamp.state.scenes.get('s')).toBe(doc);
+  });
+
+  it('records how a scene was started', async () => {
+    lamp = await startFakeLamp({ deviceId: 'aa', name: 'A' });
+    lamp.state.scenes.set('s', { mode: 'api', color: [1, 2, 3] });
+    const r = await get(lamp, 'POST', '/api/scenes/s/activate', { startAt: 5, on: true });
+    expect(parse(r)).toEqual({ status: 'ok', scene: 's', timed: false, clock: false, power: 'on' });
+    expect(lamp.state.activations).toEqual([{ name: 's', startAt: 5, on: true }]);
+    expect(lamp.state.on).toBe(true);
+    expect(parse(await get(lamp, 'POST', '/api/scenes/s/activate')).power).toBe('kept');
+    const old = await startFakeLamp({ deviceId: 'bb', name: 'B', timedScenes: false });
+    try {
+      old.state.scenes.set('s', { mode: 'api' });
+      const o = parse(await get(old, 'POST', '/api/scenes/s/activate', { on: true }));
+      expect(o).toEqual({ status: 'ok', scene: 's' });
+      expect(old.state.on).toBe(false);
+    } finally { await old.close(); }
+  });
+});
