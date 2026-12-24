@@ -394,6 +394,26 @@ describe('timed scenes', () => {
     expect(a.state.scenes.get('show')).toEqual({ color: [1, 2, 3] });
   });
 
+  it('a timeline saved after the summary was shown is not removed by that confirmation', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
+    a.state.scenes.set('show', { color: [9, 9, 9] });
+    const doc = { color: [1, 2, 3] };
+    const ask = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc });
+    expect(ask.summary).toBe('Overwrite scene "show" on Alpha.');
+    // another client saves a timed scene of that name before the user agrees
+    a.state.scenes.set('show', structuredClone(TIMED));
+    const again = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc, confirm: ask.confirm });
+    expect(again).toMatchObject({ needsConfirmation: true, refused: expect.any(String) });
+    expect(again.summary).toContain('removes its timeline (2 cues)');
+    expect(a.state.scenes.get('show')).toEqual(TIMED);
+    expect(reqs(a, 'PUT', /scenes/)).toBe(0);
+    // the new summary names it; agreeing to that one removes it
+    const done = await t.call('scene_put', { lamps: 'Alpha', name: 'show', doc, confirm: again.confirm });
+    expect(done.results[0]).toMatchObject({ ok: true });
+    expect(a.state.scenes.get('show')).toEqual(doc);
+  });
+
   it('scenes_list leaves timedScenes out when the lamp cannot be asked', async () => {
     const t = await harness();
     const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha' });
@@ -537,6 +557,24 @@ describe('copying timed scenes', () => {
     const r = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
     expect(r.needsConfirmation).toBeUndefined();
     expect(r.results[0]).toMatchObject({ ok: false, reason: 'its scene has a timeline: run again to confirm' });
+    expect(b.state.scenes.get('show')).toEqual(stored);
+    expect(reqs(b, 'PUT', /scenes/)).toBe(0);
+  });
+
+  it('a copy does not remove a timeline saved after its summary was shown', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha', grid: GRID });
+    a.state.scenes.set('show', { color: [1, 2, 3] });
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    b.state.scenes.set('show', { color: [9, 9, 9] });
+    const ask = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(ask.needsConfirmation).toBe(true);
+    expect(ask.summary).not.toContain('timeline');
+    const stored = { color: [9, 9, 9], loop: 30, cues: [{ at: 5, color: [0, 0, 9] }] };
+    b.state.scenes.set('show', structuredClone(stored));
+    const again = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta', confirm: ask.confirm });
+    expect(again).toMatchObject({ needsConfirmation: true, refused: expect.any(String) });
+    expect(again.summary).toContain('removes its timeline (1 cue)');
     expect(b.state.scenes.get('show')).toEqual(stored);
     expect(reqs(b, 'PUT', /scenes/)).toBe(0);
   });

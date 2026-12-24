@@ -127,6 +127,13 @@ async function expectedScene(c: LampClient, grid: { w: number; h: number }, b: B
   return doc;
 }
 
+/**
+ * What a confirmation is bound to for one lamp's scene: the lamp and what the summary said happens to its
+ * timeline. A timeline saved on the lamp after the summary was shown changes the key, so the old token is refused
+ * and the new summary names it.
+ */
+const sceneKey = (deviceId: string, note: string | undefined) => `scene@${deviceId}${note ? `:${note}` : ''}`;
+
 /** Each lamp's stored scene as the confirmation step read it (null: none of that name); a lamp missing here was not read. */
 type StoredScenes = Map<string, SceneDoc | null>;
 
@@ -163,7 +170,7 @@ async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, 
   for (const r of seen) {
     if (!r.ok) continue;
     if (r.existing !== undefined) stored.set(r.deviceId, r.existing);
-    if (r.scene) { replacing.push(`scene@${r.deviceId}`); what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ''}`); }
+    if (r.scene) { replacing.push(sceneKey(r.deviceId, r.note)); what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ''}`); }
     for (const s of r.scripts) { replacing.push(`script ${s}@${r.deviceId}`); what.push(`script "${s}" on ${r.lamp}`); }
   }
   return { replacing, what, stored };
@@ -243,7 +250,7 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     const targets = ctx.registry.resolveTargets(normLamps(args.lamps));
     const { stale, stored } = await differing(ctx, targets, args.name, args.doc);
     if (stale.length) {
-      const ask = confirmContent(ctx, 'scene_put', args, args.confirm, args.doc, stale.map((s) => `scene@${s.deviceId}`),
+      const ask = confirmContent(ctx, 'scene_put', args, args.confirm, args.doc, stale.map((s) => sceneKey(s.deviceId, s.note)),
         `Overwrite scene "${args.name}" on ${stale.map((s) => (s.note ? `${s.lamp} (${s.note})` : s.lamp)).join(', ')}.`);
       if (ask) return result(ask);
     }

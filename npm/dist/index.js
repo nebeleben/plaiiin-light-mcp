@@ -61324,6 +61324,7 @@ async function expectedScene(c, grid, b) {
   }
   return doc;
 }
+var sceneKey = (deviceId, note) => `scene@${deviceId}${note ? `:${note}` : ""}`;
 async function overwrites(ctx2, targets, name, b) {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx2, ids, READ5, async (c, l) => {
@@ -61353,7 +61354,7 @@ async function overwrites(ctx2, targets, name, b) {
     if (!r.ok) continue;
     if (r.existing !== void 0) stored.set(r.deviceId, r.existing);
     if (r.scene) {
-      replacing.push(`scene@${r.deviceId}`);
+      replacing.push(sceneKey(r.deviceId, r.note));
       what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ""}`);
     }
     for (const s of r.scripts) {
@@ -61430,7 +61431,7 @@ function registerScenesTools(server2, ctx2) {
         args,
         args.confirm,
         args.doc,
-        stale.map((s) => `scene@${s.deviceId}`),
+        stale.map((s) => sceneKey(s.deviceId, s.note)),
         `Overwrite scene "${args.name}" on ${stale.map((s) => s.note ? `${s.lamp} (${s.note})` : s.lamp).join(", ")}.`
       );
       if (ask) return result(ask);
@@ -62404,7 +62405,7 @@ function registerStreamTools(server2, ctx2) {
 
 // src/server.ts
 var SERVER_NAME = "plaiiin-lamps";
-var SERVER_VERSION = "0.4.0";
+var SERVER_VERSION = "0.4.1";
 var INSTRUCTIONS = 'Controls PlaiiinLight lamps on the local network. Start with lamps_list (or lamps_discover to find lamps). Tools that target lamps take `lamps` as names, deviceIds or "all" and report one result per lamp. Access is per lamp: an AI access key only allows the permissions the owner granted \u2014 a refusal names the missing permission; never try to work around it. Destructive tools first return {needsConfirmation, summary, confirm}: show the summary to the user and call again with confirm only after they agree. Reach lamps only through these tools: if one you need seems to be missing, say so instead of calling a lamp\'s web interface or HTTP API yourself.';
 function buildServer(ctx2, opts = {}) {
   const instructions = opts.guidance ? INSTRUCTIONS + GUIDANCE_INSTRUCTIONS : INSTRUCTIONS;
