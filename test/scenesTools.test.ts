@@ -1,4 +1,7 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TIMED_UNSUPPORTED } from '../src/lamp/timeline';
 import { makeHarness, type Harness } from './harness';
 
 let h: Harness | undefined;
@@ -286,5 +289,121 @@ describe('timed scenes', () => {
     await t.call('scene_put', { lamps: 'Alpha', name: 'mood', doc: { color: [2, 2, 2] }, confirm: ask.confirm });
     expect(sent).toHaveLength(1);
     expect(JSON.parse(sent[0]!)).toEqual({ color: [2, 2, 2] });
+  });
+});
+
+describe('copying timed scenes', () => {
+  const CALM = '// @param speed 0..10 = 3 how fast\nfunction shade(x, y, idx, frame, base, params) { emit(0, 0, 255); }';
+  const SHOW = { script: 'blaze', image: 'img-001', on: true, brightness: 90, loop: 60,
+    cues: [{ at: 10, fade: 2, script: 'calm' }, { at: 20, image: 'img-002', on: false }] };
+
+  async function timedSource(t: Harness) {
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha', grid: GRID });
+    a.state.effects.set('blaze', SRC);
+    a.state.effects.set('calm', CALM);
+    a.state.params.set('calm', { speed: 1 });
+    a.state.images.set('img-001', { ...GRID, label: 'Sunset', data: Buffer.alloc(24, 9) });
+    a.state.images.set('img-002', { ...GRID, label: 'Moon', data: Buffer.alloc(24, 5) });
+    a.state.scenes.set('show', structuredClone(SHOW));
+    return a;
+  }
+  /** A target that already holds an unrelated image, so copied images get other ids than on the source. */
+  async function target(t: Harness, deviceId: string, name: string, opts: { timedScenes?: boolean } = {}) {
+    const l = await t.addFake({ deviceId, name, grid: GRID, ...opts });
+    l.state.images.set('img-001', { ...GRID, label: 'Other', data: Buffer.alloc(24, 1) });
+    return l;
+  }
+  const idOf = (l: { state: { images: Map<string, { label?: string }> } }, label: string) =>
+    [...l.state.images].find(([, i]) => i.label === label)?.[0];
+  /** SHOW as it should land on `l`: its images under the target's ids, the scene-level `on` dropped. */
+  const landed = (l: Parameters<typeof idOf>[0]) => {
+    const { on: _on, ...rest } = structuredClone(SHOW);
+    return { ...rest, image: idOf(l, 'Sunset'), cues: [rest.cues[0], { ...rest.cues[1], image: idOf(l, 'Moon') }] };
+  };
+
+  it('scene_copy moves a timed scene with its cue script and cue image', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    const r = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(r.results[0]).toMatchObject({ lamp: 'Beta', ok: true });
+    expect(r.results[0].warning).toBeUndefined();
+    expect(b.state.effects.get('blaze')).toBe(SRC);
+    expect(b.state.effects.get('calm')).toBe(CALM);
+    expect(b.state.params.get('calm')).toEqual({ speed: 1 });
+    expect(b.state.images.get(idOf(b, 'Sunset')!)).toMatchObject({ data: Buffer.alloc(24, 9) });
+    expect(b.state.images.get(idOf(b, 'Moon')!)).toMatchObject({ data: Buffer.alloc(24, 5) });
+    expect(idOf(b, 'Sunset')).not.toBe('img-001');
+    expect(b.state.scenes.get('show')).toEqual(landed(b));
+  });
+
+  it('copying the same timed scene twice asks nothing the second time', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    expect((await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' })).results[0].ok).toBe(true);
+    const again = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(again.needsConfirmation).toBeUndefined();
+    expect(again.results[0]).toMatchObject({ ok: true });
+    expect(b.state.images.size).toBe(3);
+  });
+
+  it('a copy over a timed scene names the timeline', async () => {
+    const t = await harness();
+    const a = await t.addFake({ deviceId: 'aaaaaaaaaaaa', name: 'Alpha', grid: GRID });
+    a.state.scenes.set('show', { color: [1, 2, 3] });
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    b.state.scenes.set('show', { color: [9, 9, 9], loop: 30, cues: [{ at: 5, color: [0, 0, 9] }] });
+    const ask = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta' });
+    expect(ask).toMatchObject({ needsConfirmation: true, summary: expect.stringContaining('removes its timeline') });
+    const done = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Beta', confirm: ask.confirm });
+    expect(done.results[0]).toMatchObject({ ok: true });
+    expect(b.state.scenes.get('show')).toEqual({ color: [1, 2, 3] });
+  });
+
+  it('a timed scene is not copied to a lamp that cannot play it', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    const old = await target(t, 'cccccccccccc', 'Old', { timedScenes: false });
+    const r = await t.call('scene_copy', { from: 'Alpha', name: 'show', to: ['Beta', 'Old'] });
+    expect(r.results.find((x: any) => x.lamp === 'Old')).toMatchObject({ ok: false, reason: TIMED_UNSUPPORTED });
+    expect(r.results.find((x: any) => x.lamp === 'Beta')).toMatchObject({ ok: true });
+    expect(b.state.scenes.get('show')).toEqual(landed(b));
+    expect(old.state.scenes.has('show')).toBe(false);
+    expect(reqs(old, 'PUT', /./)).toBe(0);
+  });
+
+  it('the library keeps a timed scene whole', async () => {
+    const t = await harness();
+    await timedSource(t);
+    const b = await target(t, 'bbbbbbbbbbbb', 'Beta');
+    const g = await target(t, 'cccccccccccc', 'Gamma');
+    const saved = await t.call('library_save_scene', { lamp: 'Alpha', name: 'show' });
+    expect(saved).toMatchObject({ ok: true, script: 'blaze', scriptSource: true, image: true, scripts: ['blaze', 'calm'], images: 2 });
+    const file = JSON.parse(readFileSync(join(t.dir, 'library', 'scenes', 'show.json'), 'utf8'));
+    expect(file.script).toMatchObject({ name: 'blaze', source: SRC });
+    expect(file.image).toMatchObject({ w: 4, h: 2, label: 'Sunset' });
+    expect(file.scripts).toEqual([{ name: 'calm', source: CALM, params: { speed: 1 } }]);
+    expect(Object.keys(file.images)).toEqual(['img-002']);
+    expect(file.images['img-002']).toMatchObject({ w: 4, h: 2, label: 'Moon', pixels: Buffer.alloc(24, 5).toString('base64') });
+
+    expect((await t.call('library_push_scene', { name: 'show', lamps: 'Beta' })).results[0]).toMatchObject({ ok: true });
+    expect((await t.call('scene_copy', { from: 'Alpha', name: 'show', to: 'Gamma' })).results[0]).toMatchObject({ ok: true });
+    expect(b.state.scenes.get('show')).toEqual(landed(b));
+    expect(b.state.scenes.get('show')).toEqual(g.state.scenes.get('show'));
+    expect([...b.state.effects]).toEqual([...g.state.effects]);
+    expect([...b.state.params]).toEqual([...g.state.params]);
+    expect([...b.state.images]).toEqual([...g.state.images]);
+  });
+
+  it('old library files still load', async () => {
+    const t = await harness();
+    const b = await t.addFake({ deviceId: 'bbbbbbbbbbbb', name: 'Beta', grid: GRID });
+    mkdirSync(join(t.dir, 'library', 'scenes'), { recursive: true });
+    writeFileSync(join(t.dir, 'library', 'scenes', 'old.json'), JSON.stringify({ scene: { script: 'blaze' }, script: { name: 'blaze', source: SRC } }));
+    expect((await t.call('library_push_scene', { name: 'old', lamps: 'Beta' })).results[0]).toMatchObject({ ok: true });
+    expect(b.state.effects.get('blaze')).toBe(SRC);
+    expect(b.state.scenes.get('old')).toEqual({ script: 'blaze' });
   });
 });

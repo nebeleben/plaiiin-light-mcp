@@ -5,15 +5,15 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { allows, type Need } from '../lamp/access';
 import type { LampClient } from '../lamp/client';
 import { LampHttpError } from '../lamp/errors';
-import { builtIn, listing, present, readTunes } from '../lamp/scripts';
+import { builtIn, listing, present, readTunes, type Listing } from '../lamp/scripts';
 import type { FleetLamp } from '../store/fleet';
 import { Library } from '../store/library';
-import { copyScene, findSavedImage, type ImagePayload, type SceneDoc, type ScriptPayload } from '../sync/copy';
+import { copyScene, findSavedImage, imageFor, type ImagePayload, type SceneDoc, type ScriptPayload } from '../sync/copy';
 import { confirmContent, digest, stable } from './confirm';
 import { explain, failure, guard, lampArg, lampsArg, normLamps, result, type ToolContext } from './context';
 import { fanout, single, swarmFanout } from './fanout';
 import { fetchImage, gridOf } from './images';
-import { canPlayTimed, hasTimeline, mentionsTimeline, TIMED_UNSUPPORTED, timelineNote } from '../lamp/timeline';
+import { canPlayTimed, hasTimeline, looks, mentionsTimeline, TIMED_UNSUPPORTED, timelineNote } from '../lamp/timeline';
 
 const READ: Need = { minRole: 'user' };
 /** Write / delete / capture scenes. */
@@ -24,7 +24,7 @@ const CONTROL: Need = { perm: 'control', minRole: 'user' };
 const PER_LAMP = 'Returns one result per lamp: `{lamp, ok: true, …}` or `{lamp, ok: false, skipped?, reason}`.';
 const NEEDS_SCENES = 'Needs the `scenes` permission on AI keys, creator or admin otherwise.';
 const CONFIRM_NOTE =
-  'If a target already has a scene of that name (or, for a copy, a different script of the script\'s name), the first call ' +
+  'If a target already has a scene of that name (or, for a copy, a different script of the name of a script it carries), the first call ' +
   'returns {needsConfirmation, summary, confirm}: show the summary to the user and repeat the call with `confirm` only after they agree.';
 
 export const sceneName = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/, '1–32 letters, digits, _ or -').describe('Scene name (1–32 letters, digits, _ or -)');
@@ -54,8 +54,8 @@ const sceneDoc = z.object({
 const enc = (n: string) => encodeURIComponent(n);
 const ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 
-/** A scene with everything needed to recreate it on another lamp. */
-interface Bundle { scene: SceneDoc; script?: ScriptPayload; image?: ImagePayload }
+/** A scene with everything needed to recreate it on another lamp: the scripts and images its looks name (images by the id the scene uses). */
+interface Bundle { scene: SceneDoc; scripts: ScriptPayload[]; images: Record<string, ImagePayload> }
 
 /** The scene on a lamp, or null when it has none of that name. */
 export async function getScene(c: LampClient, name: string): Promise<SceneDoc | null> {
@@ -67,65 +67,104 @@ export async function getScene(c: LampClient, name: string): Promise<SceneDoc | 
   }
 }
 
-/** The scene plus its script source/tunes (uploaded scripts only) and image pixels, from one lamp. */
+/** A script to carry along: source and tunes for an uploaded one, the name only for a built-in or missing one. */
+async function scriptPayload(c: LampClient, ls: Listing, name: string): Promise<ScriptPayload> {
+  if (!present(ls, name) || builtIn(ls, name)) return { name };
+  const params = await readTunes(c, name);
+  return { name, source: await c.getText(`/api/js/${enc(name)}`), ...(params ? { params } : {}) };
+}
+
+/** The scene plus, for every look (start look and cues), its script and its image pixels, from one lamp. */
 async function readBundle(c: LampClient, name: string): Promise<Bundle> {
   const scene = await getScene(c, name);
   if (!scene) throw new Error(`no scene ${name} on this lamp`);
-  const bundle: Bundle = { scene };
-  if (typeof scene.script === 'string') {
-    const ls = await listing(c);
-    if (present(ls, scene.script) && !builtIn(ls, scene.script)) {
-      const params = await readTunes(c, scene.script);
-      bundle.script = { name: scene.script, source: await c.getText(`/api/js/${enc(scene.script)}`), ...(params ? { params } : {}) };
-    } else bundle.script = { name: scene.script };
+  const bundle: Bundle = { scene, scripts: [], images: {} };
+  let ls: Listing | undefined;
+  const tried = new Set<string>();
+  for (const { look } of looks(scene)) {
+    const { script, image } = look;
+    if (typeof script === 'string' && !bundle.scripts.some((s) => s.name === script)) {
+      ls ??= await listing(c);
+      bundle.scripts.push(await scriptPayload(c, ls, script));
+    }
+    if (typeof image === 'string' && !tried.has(image)) {
+      tried.add(image);
+      const img = await fetchImage(c, image).catch(() => undefined);
+      if (img) bundle.images[image] = img;
+    }
   }
-  if (typeof scene.image === 'string') bundle.image = await fetchImage(c, scene.image).catch(() => undefined);
   return bundle;
 }
 
+const imageKey = (i: ImagePayload) => ({ w: i.w, h: i.h, label: i.label ?? null, pixels: digest(Buffer.from(i.pixels).toString('base64')) });
 const bundleKey = (b: Bundle) => ({
-  scene: b.scene, script: b.script ?? null,
-  image: b.image ? { w: b.image.w, h: b.image.h, label: b.image.label ?? null, pixels: digest(Buffer.from(b.image.pixels).toString('base64')) } : null,
+  scene: b.scene, scripts: b.scripts,
+  images: Object.fromEntries(Object.entries(b.images).map(([id, i]) => [id, imageKey(i)])),
 });
 
 const sansPower = (s: SceneDoc): SceneDoc => { const { on: _p, ...rest } = s; return rest; };
 const sameDoc = (a: object, b: object) => stable(a) === stable(b);
 
 /**
- * Which of `targets` would lose something: a scene of that name, or (when copying a bundle with a script
- * source) a different uploaded script of the script's name. Only lamps that may write scenes are looked at.
+ * What copyScene would store on a lamp with this grid: the scene without power, every image field as the
+ * id of an identical image already saved there (one for another grid, or without pixels, left out).
+ * Undefined when an image would first have to be saved there — then the scene changes anyway.
  */
-async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, b?: Bundle): Promise<{ replacing: string[]; what: string[] }> {
+async function expectedScene(c: LampClient, grid: { w: number; h: number }, b: Bundle): Promise<SceneDoc | undefined> {
+  const doc = structuredClone(sansPower(b.scene));
+  const found = new Map<string, string | undefined>();
+  for (const { look } of looks(doc)) {
+    if (look.image === undefined) continue;
+    const img = imageFor(b.images, look.image);
+    if (!img || img.w !== grid.w || img.h !== grid.h) { delete look.image; continue; }
+    const id = look.image as string;
+    if (!found.has(id)) found.set(id, await findSavedImage(c, img));
+    const there = found.get(id);
+    if (!there) return undefined;
+    look.image = there;
+  }
+  return doc;
+}
+
+/**
+ * Which of `targets` would lose something: a scene of that name that the copy would change, or a different
+ * uploaded script of the name of a script the bundle carries the source of. Only lamps that may write scenes are looked at.
+ */
+async function overwrites(ctx: ToolContext, targets: FleetLamp[], name: string, b: Bundle): Promise<{ replacing: string[]; what: string[] }> {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx, ids, READ, async (c, l) => {
     const existing = await getScene(c, name);
     let scene = false;
-    if (existing && b) {
-      // what the copy would write there: the source scene without power, its image as the target's id
-      const expected: SceneDoc = sansPower(b.scene);
-      if (typeof expected.image === 'string') {
-        const grid = await gridOf(c, l);
-        const id = b.image && b.image.w === grid.w && b.image.h === grid.h ? await findSavedImage(c, b.image) : undefined;
-        if (id) expected.image = id; else delete expected.image;
-        scene = !id && b.image && b.image.w === grid.w && b.image.h === grid.h ? true : !sameDoc(sansPower(existing), expected);
-      } else scene = !sameDoc(sansPower(existing), expected);
-    } else scene = !!existing;
-    let script = false;
-    if (b?.script?.source !== undefined) {
-      const ls = await listing(c);
-      script = present(ls, b.script.name) && !builtIn(ls, b.script.name)
-        && (await c.getText(`/api/js/${enc(b.script.name)}`)) !== b.script.source;
+    let note: string | undefined;
+    if (existing) {
+      const expected = await expectedScene(c, await gridOf(c, l), b);
+      scene = !expected || !sameDoc(sansPower(existing), expected);
+      if (scene) note = timelineNote(existing, expected ?? b.scene);
     }
-    return { scene, script };
+    const scripts: string[] = [];
+    const uploaded = b.scripts.filter((s) => s.source !== undefined);
+    if (uploaded.length) {
+      const ls = await listing(c);
+      for (const s of uploaded) {
+        if (present(ls, s.name) && !builtIn(ls, s.name) && (await c.getText(`/api/js/${enc(s.name)}`)) !== s.source) scripts.push(s.name);
+      }
+    }
+    return { scene, note, scripts };
   });
   const replacing: string[] = [];
   const what: string[] = [];
   for (const r of seen) {
     if (!r.ok) continue;
-    if (r.scene) { replacing.push(`scene@${r.deviceId}`); what.push(`scene "${name}" on ${r.lamp}`); }
-    if (r.script) { replacing.push(`script@${r.deviceId}`); what.push(`script "${b!.script!.name}" on ${r.lamp}`); }
+    if (r.scene) { replacing.push(`scene@${r.deviceId}`); what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ''}`); }
+    for (const s of r.scripts) { replacing.push(`script ${s}@${r.deviceId}`); what.push(`script "${s}" on ${r.lamp}`); }
   }
   return { replacing, what };
+}
+
+/** `doc` as it must be sent: a document that says nothing of the timeline would keep a stored one, an explicit empty `cues` removes it. */
+async function dropsStoredTimeline(c: LampClient, name: string, doc: SceneDoc): Promise<SceneDoc> {
+  const stored = mentionsTimeline(doc) ? null : await getScene(c, name);
+  return stored && hasTimeline(stored) ? { ...doc, cues: [] } : doc;
 }
 
 /** Write a bundle to `targets` (after the confirmation step). Shared by scene_copy and library_push_scene. */
@@ -139,8 +178,9 @@ async function writeBundle(
     if (ask) return result(ask);
   }
   return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c, l) => {
-    const grid = await gridOf(c, l);
-    const warnings = await copyScene(c, grid, { name, scene: b.scene, ...(b.script ? { script: b.script } : {}), ...(b.image ? { image: b.image } : {}) });
+    if (hasTimeline(b.scene) && !(await canPlayTimed(c))) throw new Error(TIMED_UNSUPPORTED);
+    const scene = await dropsStoredTimeline(c, name, b.scene);
+    const warnings = await copyScene(c, await gridOf(c, l), { name, scene, scripts: b.scripts, images: b.images });
     return { name, ...(warnings.length ? { warning: warnings.join('; ') } : {}) };
   }) });
 }
@@ -193,9 +233,7 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
     }
     return result({ results: await fanout(ctx, targets.map((l) => l.deviceId), SCENES, async (c) => {
       if (hasTimeline(args.doc) && !(await canPlayTimed(c))) throw new Error(TIMED_UNSUPPORTED);
-      // a document that says nothing of the timeline would keep the stored one: an explicit empty `cues` removes it
-      const stored = mentionsTimeline(args.doc) ? null : await getScene(c, args.name);
-      await c.send('PUT', `/api/scenes/${enc(args.name)}`, stored && hasTimeline(stored) ? { ...args.doc, cues: [] } : args.doc);
+      await c.send('PUT', `/api/scenes/${enc(args.name)}`, await dropsStoredTimeline(c, args.name, args.doc));
       return { name: args.name };
     }) });
   }));
@@ -273,10 +311,11 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('scene_copy', {
     title: 'Copy a scene between lamps',
     description:
-      'Copy a scene from one lamp to others as the apps\' swarm sync does: an uploaded script (source + tune values) and the ' +
-      'scene\'s image travel along (the image is saved on the target, the scene points at its new id); a target with another ' +
-      'grid gets the scene without the image and a `warning`; a built-in script must exist on the target. The scene is ' +
-      `written without power. ${CONFIRM_NOTE} ${NEEDS_SCENES} ${PER_LAMP}`,
+      'Copy a scene from one lamp to others as the apps\' swarm sync does: the uploaded scripts (source + tune values) and the ' +
+      'images of the scene and of each of its cues travel along (an image is saved on the target, the scene points at its new id); ' +
+      'a target with another grid gets the scene without that image and a `warning`; a built-in script the scene itself names must ' +
+      'exist on the target, one only a cue names gives a `warning` when it is missing. A timed scene is only copied to lamps that ' +
+      `report \`timedScenes\`. The scene is written without power. ${CONFIRM_NOTE} ${NEEDS_SCENES} ${PER_LAMP}`,
     inputSchema: { from: lampArg.describe('Source lamp name or deviceId'), name: sceneName, to: lampsArg, confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args) => guard(async () => {
@@ -296,15 +335,15 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('library_save_scene', {
     title: 'Save a scene to the library',
     description:
-      'Save a scene from a lamp into the library on this computer under the same name, with its uploaded script (source + ' +
-      'tune values) and its image pixels, so it can be pushed to other lamps. Replacing a different library entry first returns ' +
+      'Save a scene from a lamp into the library on this computer under the same name, with the uploaded scripts (source + ' +
+      'tune values) and image pixels of the scene and its cues, so it can be pushed to other lamps. Replacing a different library entry first returns ' +
       '{needsConfirmation, summary, confirm}: show it and repeat with `confirm` only after the user agrees. Reads the lamp only.',
     inputSchema: { lamp: lampArg, name: sceneName, confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args) => guard(async () => {
     const [r] = await fanout(ctx, [args.lamp], READ, (c) => readBundle(c, args.name));
     if (!r!.ok) return result(r, true);
-    const b: Bundle = { scene: r!.scene, ...(r!.script ? { script: r!.script } : {}), ...(r!.image ? { image: r!.image } : {}) };
+    const b: Bundle = { scene: r!.scene, scripts: r!.scripts, images: r!.images };
     const doc = toLibrary(b);
     const exists = library.list('scenes').includes(args.name);
     const replaced = exists && digest(library.readScene(args.name)) !== digest(doc);
@@ -314,14 +353,16 @@ export function registerScenesTools(server: McpServer, ctx: ToolContext): void {
       if (ask) return result(ask);
     }
     library.writeScene(args.name, doc);
+    const start = b.scripts.find((s) => s.name === b.scene.script);
     return result({ lamp: r!.lamp, deviceId: r!.deviceId, ok: true, name: args.name, replaced,
-      script: b.script?.name ?? null, scriptSource: b.script?.source !== undefined, image: !!b.image });
+      script: start?.name ?? null, scriptSource: start?.source !== undefined, image: !!imageFor(b.images, b.scene.image),
+      scripts: b.scripts.map((s) => s.name), images: Object.keys(b.images).length });
   }));
 
   server.registerTool('library_push_scene', {
     title: 'Push a library scene to lamps',
     description:
-      'Write a scene from the library on this computer to lamps, with its script and image (as scene_copy). ' +
+      'Write a scene from the library on this computer to lamps, with its scripts and images (as scene_copy). ' +
       `${CONFIRM_NOTE} ${NEEDS_SCENES} ${PER_LAMP}`,
     inputSchema: { name: sceneName.describe('Library scene name (see library_list)'), lamps: lampsArg, confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -345,22 +386,36 @@ async function differing(ctx: ToolContext, targets: FleetLamp[], name: string, d
   return out;
 }
 
-/** Library file: `{scene, script?: {name, source?, params?}, image?: {w, h, label?, pixels: base64}}`. */
+const imageToFile = (i: ImagePayload) => ({ w: i.w, h: i.h, ...(i.label ? { label: i.label } : {}), pixels: Buffer.from(i.pixels).toString('base64') });
+const imageFromFile = (j: LibraryImageFile): ImagePayload =>
+  ({ w: j.w, h: j.h, pixels: new Uint8Array(Buffer.from(j.pixels, 'base64')), ...(j.label ? { label: j.label } : {}) });
+interface LibraryImageFile { w: number; h: number; label?: string; pixels: string }
+
+/**
+ * Library file: `{scene, script?: {name, source?, params?}, image?: {w, h, label?, pixels: base64}, scripts?, images?}`.
+ * `script` and `image` are the start look's; `scripts` holds the other scripts the cues name, `images` maps
+ * the other image ids the cues name.
+ */
 function toLibrary(b: Bundle): object {
+  const script = b.scripts.find((s) => s.name === b.scene.script);
+  const image = imageFor(b.images, b.scene.image);
+  const scripts = b.scripts.filter((s) => s.name !== b.scene.script);
+  const images = Object.entries(b.images).filter(([id]) => id !== b.scene.image);
   return {
     scene: b.scene,
-    ...(b.script ? { script: b.script } : {}),
-    ...(b.image ? { image: { w: b.image.w, h: b.image.h, ...(b.image.label ? { label: b.image.label } : {}), pixels: Buffer.from(b.image.pixels).toString('base64') } } : {}),
+    ...(script ? { script } : {}),
+    ...(image ? { image: imageToFile(image) } : {}),
+    ...(scripts.length ? { scripts } : {}),
+    ...(images.length ? { images: Object.fromEntries(images.map(([id, i]) => [id, imageToFile(i)])) } : {}),
   };
 }
 
-/** Also accepts a plain scene document (a file dropped into the library by hand). */
+/** Also accepts files written before timed scenes, and a plain scene document (a file dropped into the library by hand). */
 function fromLibrary(o: object): Bundle {
-  const j = o as { scene?: SceneDoc; script?: ScriptPayload; image?: { w: number; h: number; label?: string; pixels: string } };
-  if (!j.scene || typeof j.scene !== 'object') return { scene: o as SceneDoc };
-  return {
-    scene: j.scene,
-    ...(j.script ? { script: j.script } : {}),
-    ...(j.image ? { image: { w: j.image.w, h: j.image.h, pixels: new Uint8Array(Buffer.from(j.image.pixels, 'base64')), ...(j.image.label ? { label: j.image.label } : {}) } } : {}),
-  };
+  const j = o as { scene?: SceneDoc; script?: ScriptPayload; image?: LibraryImageFile; scripts?: ScriptPayload[]; images?: Record<string, LibraryImageFile> };
+  if (!j.scene || typeof j.scene !== 'object') return { scene: o as SceneDoc, scripts: [], images: {} };
+  const images: Record<string, ImagePayload> = {};
+  if (j.image && typeof j.scene.image === 'string') images[j.scene.image] = imageFromFile(j.image);
+  for (const [id, i] of Object.entries(j.images ?? {})) images[id] = imageFromFile(i);
+  return { scene: j.scene, scripts: [...(j.script ? [j.script] : []), ...(j.scripts ?? [])], images };
 }
