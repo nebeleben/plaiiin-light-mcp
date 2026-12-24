@@ -185,14 +185,17 @@ for each program.
 - **Effects** — write an effect script, preview it locally as a picture of its first frames, check and compile
   it on the lamp, upload it, tune it, copy it to other lamps, keep a local library.
 - **Images** — draw pixel art or send a PNG, save, show, label, copy, delete.
-- **Scenes** — capture what a lamp shows, edit, activate, copy between lamps.
+- **Scenes** — capture what a lamp shows, edit, activate, copy between lamps. Timed scenes (cues, loop,
+  fades) are written, copied and started together on several lamps in step.
+- **Plays** — name a set of lamps or swarms with a scene (or off) each, and start them all with one
+  command; kept on this computer.
 - **Streaming** — GIFs, PNG frames or a script, live to the lamp.
 - **Firmware** — compare lamps with the newest release and install it, one lamp at a time, with a
   checksum check.
 
 **Guides.** Doing these jobs well takes some know-how — how an effect script is written and
-tested, how access works. The server carries five guides (compose-effect, draw-image, scenes,
-fleet-ota, lamp-access) and offers them three ways, because programs differ in what they support:
+tested, how access works. The server carries six guides (compose-effect, draw-image, scenes,
+plays, fleet-ota, lamp-access) and offers them three ways, because programs differ in what they support:
 through the tool `lamps_guide`, as MCP prompts, and as MCP resources
 (`plaiiin-lamps://skills/<name>`). The assistant is told to read the matching guide before it
 starts such a job.
@@ -216,6 +219,7 @@ With `--profile <name>`:
   Windows: `~/.plaiiin/lamps-<name>/secrets.json`, readable only by you.
 - `~/.plaiiin/lamps-<name>/fleet.json` — the lamps this profile knows. No secrets.
 - `~/.plaiiin/lamps-<name>/library/` — effects, images and scenes you saved to the local library.
+- `~/.plaiiin/lamps-<name>/plays.json` — your Plays (separate from the apps' Theater).
 
 ## Safety
 
