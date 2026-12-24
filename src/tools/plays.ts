@@ -3,10 +3,10 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Need } from '../lamp/access';
 import type { FleetLamp } from '../store/fleet';
 import { LampHttpError, LampUnreachable } from '../lamp/errors';
-import { lampClock, sharedStart, startScene } from '../lamp/start';
-import { PlayStore, type PlayEntry } from '../store/plays';
+import { lampClock, sharedStart, startReport, startScene } from '../lamp/start';
+import { checkOnePerTarget, PlayStore, type PlayEntry } from '../store/plays';
 import { confirmContent, stable } from './confirm';
-import { explain, failure, guard, result, type ToolContext } from './context';
+import { errorText, explain, failure, guard, result, type ToolContext } from './context';
 import { fanout } from './fanout';
 import { getScene, sceneName } from './scenes';
 import { refreshSwarms } from './swarm';
@@ -37,7 +37,7 @@ export function membersOf(fleet: FleetLamp[], e: PlayEntry): FleetLamp[] {
 type EntryArg = z.infer<typeof entryShape>;
 
 function build(ctx: ToolContext, args: EntryArg[]): PlayEntry[] {
-  return args.map((a, i) => {
+  const entries = args.map((a, i): PlayEntry => {
     const n = i + 1;
     if ((a.lamp === undefined) === (a.swarm === undefined)) throw new Error(`entry ${n}: give exactly one of lamp and swarm`);
     if ((a.scene === undefined) === (a.off !== true)) throw new Error(`entry ${n}: give exactly one of scene and off`);
@@ -47,11 +47,24 @@ function build(ctx: ToolContext, args: EntryArg[]): PlayEntry[] {
     try { l = ctx.registry.lookup(a.lamp!); } catch (e) { throw new Error(`entry ${n}: ${e instanceof Error ? e.message : String(e)}`); }
     return { target: { lamp: l.name, deviceId: l.deviceId }, action };
   });
+  checkOnePerTarget(entries);
+  return entries;
+}
+
+const hasSwarm = (entries: PlayEntry[]) => entries.some((e) => 'swarm' in e.target);
+const entryCount = (n: number) => `${n} ${n === 1 ? 'entry' : 'entries'}`;
+
+/** Why a scene entry's lamp did not start it: a 404 is the scene itself missing, or a start look the lamp cannot show. */
+function startFailure(err: unknown, l: FleetLamp, scene: boolean): string {
+  if (scene && err instanceof LampHttpError && err.status === 404) {
+    return err.message === 'no such scene' ? 'scene missing on lamp' : `scene cannot start: ${err.message}`;
+  }
+  return explain(err, l, CONTROL);
 }
 
 /** What each scene entry's lamps say about the scene; nothing is sent but reads. */
 async function warningsFor(ctx: ToolContext, entries: PlayEntry[]): Promise<string[]> {
-  await refreshSwarms(ctx);
+  if (hasSwarm(entries)) await refreshSwarms(ctx);
   const fleet = ctx.registry.list();
   const out: string[] = [];
   for (const e of entries) {
@@ -69,7 +82,9 @@ async function warningsFor(ctx: ToolContext, entries: PlayEntry[]): Promise<stri
 }
 
 /** What one entry reports: where it went, what it did, and the lamp that got the request (or why none did). */
-async function runEntry(ctx: ToolContext, e: PlayEntry, candidates: FleetLamp[], startAt: number | undefined, refused: string | undefined): Promise<Record<string, unknown>> {
+async function runEntry(
+  ctx: ToolContext, e: PlayEntry, candidates: FleetLamp[], startAt: number | undefined, shared: boolean, refused: string | undefined,
+): Promise<Record<string, unknown>> {
   const head = { target: e.target, ...('scene' in e.action ? { scene: e.action.scene } : { off: true }) };
   if (!candidates.length) return { ...head, ok: false, reason: refused ?? ('swarm' in e.target ? 'swarm has no known member' : 'lamp not known to this assistant') };
   let first: string | undefined;
@@ -77,18 +92,18 @@ async function runEntry(ctx: ToolContext, e: PlayEntry, candidates: FleetLamp[],
   for (const l of candidates) {
     try {
       const r = await ctx.registry.call(l.deviceId, async (c) => {
-        if ('scene' in e.action) return startScene(c, e.action.scene, { startAt, on: true });
+        if ('scene' in e.action) return startReport(await startScene(c, e.action.scene, { startAt, on: true }), shared);
         await c.send('POST', '/api/power', { on: false });
         return {};
       });
-      return { ...head, ok: true, lamp: l.name, ...(r.timed !== undefined ? { timed: r.timed } : {}), ...(startAt !== undefined && r.clock === false ? { clock: false } : {}) };
+      return { ...head, ok: true, lamp: l.name, ...r };
     } catch (err) {
-      const reason = err instanceof LampHttpError && err.status === 404 && 'scene' in e.action ? 'scene missing on lamp' : explain(err, l, CONTROL);
+      const reason = startFailure(err, l, 'scene' in e.action);
       if (err instanceof LampUnreachable) unreachable ??= reason;
       else first ??= reason;
     }
   }
-  return { ...head, ok: false, reason: first ?? unreachable ?? 'no request was made' };
+  return { ...head, ok: false, reason: (first ?? unreachable)! };
 }
 
 export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
@@ -97,7 +112,8 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
   server.registerTool('plays_list', {
     title: 'List Plays',
     description: `List the Plays: named lists of entries, each naming one lamp or one swarm and what it does (show a scene stored on it, or switch off). ${WHERE} ` +
-      'An entry whose lamp is not known to this assistant, or whose swarm has no known member, carries a `problem`. Makes no lamp request.',
+      'An entry whose lamp is not known to this assistant, or whose swarm has no known member, carries a `problem`. ' +
+      "`unreadable: 'plays.json'` means the file exists but cannot be read as Plays: it is kept, and moved aside on the next save. Makes no lamp request.",
     inputSchema: {},
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async () => guard(async () => {
@@ -115,14 +131,15 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
         return { ...target, ...e.action, ...(problem ? { problem } : {}) };
       }),
     }));
-    return result({ plays, count: plays.length });
+    return result({ plays, count: plays.length, ...(store.unreadable() ? { unreadable: 'plays.json' } : {}) });
   }));
 
   server.registerTool('play_put', {
     title: 'Create or replace a Play',
     description: `Create a Play, or replace the one of that name, from 1–64 entries: each exactly one of \`lamp\` / \`swarm\` and exactly one of \`scene\` / \`off\`; ` +
       `one entry per lamp or swarm. ${WHERE} Scenes missing on a lamp are reported as \`warnings\`; the Play is saved anyway. ` +
-      'Replacing a Play with different entries first returns {needsConfirmation, summary, confirm}: show it and repeat with `confirm` only after the user agrees.',
+      'Replacing a Play with different entries first returns {needsConfirmation, summary, confirm}: show it and repeat with `confirm` only after the user agrees. ' +
+      '`movedAside` names the backup an unreadable `plays.json` was moved to before the save.',
     inputSchema: { name: playName, entries: z.array(entryShape).min(1).max(64), confirm: confirmArg },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async (args) => guard(async () => {
@@ -130,12 +147,18 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
     const old = store.get(args.name);
     if (old && stable(old.entries) !== stable(entries)) {
       const ask = confirmContent(ctx, 'play_put', args, args.confirm, entries, [old.name],
-        `Replace the Play "${old.name}" (${old.entries.length} entries) with ${entries.length} entries.`);
+        `Replace the Play "${old.name}" (${entryCount(old.entries.length)}) with ${entryCount(entries.length)}.`);
       if (ask) return result(ask);
     }
-    const { play, replaced } = store.put(args.name, entries);
-    const warnings = await warningsFor(ctx, entries);
-    return result({ ok: true, name: play.name, entries: play.entries.length, replaced, ...(warnings.length ? { warnings } : {}) });
+    const { play, replaced, movedAside } = store.put(args.name, entries);
+    let warnings: string[];
+    try {
+      warnings = await warningsFor(ctx, entries);
+    } catch (e) {
+      warnings = [`the scenes could not be checked (${errorText(e)})`];
+    }
+    return result({ ok: true, name: play.name, entries: play.entries.length, replaced,
+      ...(movedAside ? { movedAside } : {}), ...(warnings.length ? { warnings } : {}) });
   }));
 
   server.registerTool('play_delete', {
@@ -147,7 +170,7 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
     const p = store.get(args.name);
     if (!p) return failure(`no Play "${args.name}"`);
     const ask = confirmContent(ctx, 'play_delete', args, args.confirm, p.entries, [p.name],
-      `Delete the Play "${p.name}" (${p.entries.length} entries). This can't be undone.`);
+      `Delete the Play "${p.name}" (${entryCount(p.entries.length)}). This can't be undone.`);
     if (ask) return result(ask);
     store.delete(p.name);
     return result({ ok: true, deleted: p.name });
@@ -155,17 +178,18 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
 
   server.registerTool('play_start', {
     title: 'Start a Play',
-    description: 'Apply a Play: its scene entries start together at one shared moment and switch their lamps on, its `off` entries switch off. ' +
-      'Lamps without an entry are left alone, and one failing entry never stops the others (each result says `ok` or why not). ' +
+    description: 'Apply a Play: its scene entries switch their lamps on and, when there are two or more, start together at one shared moment; ' +
+      'its `off` entries switch off. Lamps without an entry are left alone, and one failing entry never stops the others (each result says `ok` or why not). ' +
       'A swarm entry is one request to one member, the swarm relays it; if that member fails the next is tried. ' +
-      '`clock: false` on a result means that lamp has no time sync and started on arrival (still a success); `timed: true` means the scene runs a timeline. ' +
+      '`clock: false` on a result means that lamp started on arrival instead of at the shared moment (no time sync, or firmware older than 2.10; ' +
+      'still a success); `timed: true` means the scene runs a timeline. ' +
       'Writes nothing to a lamp. Needs the `control` permission on AI keys. ' + WHERE,
     inputSchema: { name: playName },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ name }) => guard(async () => {
     const play = store.get(name);
     if (!play) return failure(`no Play "${name}"`);
-    await refreshSwarms(ctx);
+    if (hasSwarm(play.entries)) await refreshSwarms(ctx);
     const fleet = ctx.registry.list();
     const plan = await Promise.all(play.entries.map(async (e) => {
       const members = membersOf(fleet, e);
@@ -177,11 +201,12 @@ export function registerPlaysTools(server: McpServer, ctx: ToolContext): void {
       }
       return { e, allowed, refused };
     }));
-    const timed = plan.filter((p) => 'scene' in p.e.action && p.allowed.length);
-    const startAt = timed.length >= 2
-      ? await sharedStart(timed.map((p) => () => ctx.registry.call(p.allowed[0]!.deviceId, lampClock)))
+    const starting = plan.filter((p) => 'scene' in p.e.action && p.allowed.length);
+    const shared = starting.length >= 2;
+    const startAt = shared
+      ? await sharedStart(starting.map((p) => () => ctx.registry.call(p.allowed[0]!.deviceId, lampClock)))
       : undefined;
-    const results = await Promise.all(plan.map((p) => runEntry(ctx, p.e, p.allowed, startAt, p.refused)));
+    const results = await Promise.all(plan.map((p) => runEntry(ctx, p.e, p.allowed, startAt, shared, p.refused)));
     return result({ play: play.name, results });
   }));
 }

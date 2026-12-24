@@ -49,6 +49,18 @@ function parsePlays(text: string): Play[] | null {
 
 const same = (a: string, b: string): boolean => a.trim().toLowerCase() === b.trim().toLowerCase();
 
+/** Throws when two entries name the same lamp or swarm. */
+export function checkOnePerTarget(entries: PlayEntry[]): void {
+  const seen = new Set<string>();
+  for (const e of entries) {
+    const k = targetKey(e.target);
+    if (seen.has(k)) {
+      throw new Error(`two entries for the same lamp or swarm (${'swarm' in e.target ? e.target.swarm : e.target.lamp})`);
+    }
+    seen.add(k);
+  }
+}
+
 /** `<dir>/plays.json` in the lamp apps' format. Read on every call, written atomically. */
 export class PlayStore {
   private readonly file: string;
@@ -66,48 +78,56 @@ export class PlayStore {
     return (this.read() ?? []).find((p) => same(p.name, name));
   }
 
-  put(name: string, entries: PlayEntry[]): { play: Play; replaced: boolean } {
+  /** True when `plays.json` exists but cannot be read as Plays (it is moved aside on the next save). */
+  unreadable(): boolean {
+    return this.read() === null;
+  }
+
+  /** `movedAside`: the backup's file name, when an unreadable file had to be moved aside first. */
+  put(name: string, entries: PlayEntry[]): { play: Play; replaced: boolean; movedAside?: string } {
     const trimmed = name.trim();
     if (trimmed.length < 1 || trimmed.length > MAX_NAME) throw new Error('a Play needs a name of 1–64 characters');
     if (entries.length > MAX_ENTRIES) throw new Error('a Play has at most 64 entries');
-    const seen = new Set<string>();
-    for (const e of entries) {
-      const k = targetKey(e.target);
-      if (seen.has(k)) {
-        throw new Error(`two entries for the same lamp or swarm (${'swarm' in e.target ? e.target.swarm : e.target.lamp})`);
-      }
-      seen.add(k);
-    }
-    const plays = this.readForWrite();
+    checkOnePerTarget(entries);
+    const read = this.read();
+    const movedAside = read === null ? this.moveAside() : undefined;
+    const plays = read ?? [];
     const i = plays.findIndex((p) => same(p.name, trimmed));
     const id = plays[i]?.id ?? randomUUID().toUpperCase();
     const play: Play = { id, name: trimmed, entries: entries.map((e) => parseEntry(e) as PlayEntry) };
     if (i >= 0) plays[i] = play; else plays.push(play);
     this.write(plays);
-    return { play, replaced: i >= 0 };
+    return { play, replaced: i >= 0, ...(movedAside ? { movedAside } : {}) };
   }
 
+  /** An unreadable file holds no Play to delete: nothing is moved or written. */
   delete(name: string): boolean {
-    const plays = this.readForWrite();
+    const plays = this.read() ?? [];
     const kept = plays.filter((p) => !same(p.name, name));
     if (kept.length === plays.length) return false;
     this.write(kept);
     return true;
   }
 
-  /** Missing or unreadable file → null. */
+  /** A missing file → no Plays; a file that is not Plays (bad JSON, other shape) → null; any other read error is thrown. */
   private read(): Play[] | null {
     let text: string;
-    try { text = readFileSync(this.file, 'utf8'); } catch { return null; }
+    try {
+      text = readFileSync(this.file, 'utf8');
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw e;
+    }
     return parsePlays(text);
   }
 
-  /** Like read, but a file that exists and cannot be understood is moved aside first, never overwritten. */
-  private readForWrite(): Play[] {
-    const plays = this.read();
-    if (plays) return plays;
-    if (existsSync(this.file)) renameSync(this.file, join(this.dir, 'plays.unreadable.json'));
-    return [];
+  /** Move the unreadable file to the first free `plays.unreadable[-N].json`, never over an earlier backup; returns that name. */
+  private moveAside(): string {
+    let n = 1;
+    const name = () => (n === 1 ? 'plays.unreadable.json' : `plays.unreadable-${n}.json`);
+    while (existsSync(join(this.dir, name()))) n++;
+    renameSync(this.file, join(this.dir, name()));
+    return name();
   }
 
   private write(plays: Play[]): void {

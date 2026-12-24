@@ -1,6 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeHarness, type Harness } from './harness';
 
 let h: Harness | undefined;
@@ -92,7 +92,7 @@ describe('play tools', () => {
     const two = [{ lamp: 'Alpha', off: true }, { lamp: 'Beta', off: true }];
     const ask = await t.call('play_put', { name: 'P', entries: two });
     expect(ask.needsConfirmation).toBe(true);
-    expect(ask.summary).toContain('Replace the Play "P" (1 entries) with 2 entries.');
+    expect(ask.summary).toContain('Replace the Play "P" (1 entry) with 2 entries.');
     expect(saved(t)[0].entries).toHaveLength(1);
     const done = await t.call('play_put', { name: 'P', entries: two, confirm: ask.confirm });
     expect(done).toMatchObject({ ok: true, entries: 2, replaced: true });
@@ -125,6 +125,52 @@ describe('play tools', () => {
     expect(await t.call('play_delete', { name: 'movie night', confirm: ask.confirm })).toMatchObject({ ok: true, deleted: 'Movie night' });
     expect(saved(t)).toHaveLength(0);
     expect(await t.call('play_delete', { name: 'x' })).toMatchObject({ ok: false, reason: 'no Play "x"' });
+  });
+
+  it('plays_list and play_put tell about an unreadable file', async () => {
+    const t = await harness();
+    await fleet(t);
+    writeFileSync(join(t.dir, 'plays.json'), '{broken');
+    const l = await t.call('plays_list');
+    expect(l).toMatchObject({ plays: [], count: 0, unreadable: 'plays.json' });
+    const r = await t.call('play_put', { name: 'P', entries: [{ lamp: 'Alpha', off: true }] });
+    expect(r).toMatchObject({ ok: true, movedAside: 'plays.unreadable.json' });
+    expect(readFileSync(join(t.dir, 'plays.unreadable.json'), 'utf8')).toBe('{broken');
+    expect((await t.call('plays_list')).unreadable).toBeUndefined();
+    expect((await t.call('play_put', { name: 'Q', entries: [{ lamp: 'Alpha', off: true }] })).movedAside).toBeUndefined();
+  });
+
+  it('refuses two entries for one lamp before any confirmation', async () => {
+    const t = await harness();
+    await fleet(t);
+    await t.call('play_put', { name: 'P', entries: [{ lamp: 'Alpha', off: true }] });
+    const r = await t.call('play_put', { name: 'P', entries: [{ lamp: 'Alpha', off: true }, { lamp: 'aaaaaaaaaaaa', scene: 'Movie' }] });
+    expect(r).toMatchObject({ ok: false, reason: 'two entries for the same lamp or swarm (Alpha)' });
+    expect(r.needsConfirmation).toBeUndefined();
+    expect(saved(t)[0].entries).toHaveLength(1);
+  });
+
+  it('a saved Play reports ok even when its scenes cannot be checked', async () => {
+    const t = await harness();
+    await fleet(t);
+    const spy = vi.spyOn(t.registry, 'list').mockImplementation(() => { throw new Error('fleet gone'); });
+    const r = await t.call('play_put', { name: 'P', entries: [{ lamp: 'Alpha', scene: 'Movie' }] });
+    spy.mockRestore();
+    expect(r).toMatchObject({ ok: true, name: 'P', warnings: ['the scenes could not be checked (fleet gone)'] });
+    expect(saved(t).map((p: any) => p.name)).toEqual(['P']);
+  });
+
+  it('a Play of lamp entries asks no lamp for its swarm', async () => {
+    const t = await harness();
+    const { a, b } = await fleet(t);
+    const c = await t.addFake({ deviceId: 'cccccccccccc', name: 'Gamma' });
+    a.state.ntp = { synced: true, now: 1_798_000_000_000 };
+    const marks = [a, b, c].map((f) => f.state.requests.length);
+    await t.call('play_put', { name: 'P', entries: [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', off: true }] });
+    await t.call('play_start', { name: 'P' });
+    const [ra, rb, rc] = [a, b, c].map((f, i) => f.state.requests.slice(marks[i]));
+    expect(rc).toEqual([]);
+    for (const r of [ra!, rb!]) expect(r.filter((q) => q.path === '/api/swarm')).toEqual([]);
   });
 
   it('makes no lamp request to list', async () => {
@@ -167,6 +213,41 @@ describe('play tools', () => {
       expect(a.state.on).toBe(true);
       expect(b.state.on).toBe(true);
       expect(c.state.on).toBe(false);
+    });
+
+    it('nobody has a clock: every scene entry says clock: false', async () => {
+      const t = await harness();
+      const { a, b } = await trio(t, { synced: [false, false] });
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }, { lamp: 'Gamma', off: true }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0]).toMatchObject({ ok: true, clock: false });
+      expect(r.results[1]).toMatchObject({ ok: true, clock: false });
+      expect(r.results[2]).not.toHaveProperty('clock');
+      expect(a.state.activations[0]!.startAt).toBeUndefined();
+      expect(b.state.activations[0]!.startAt).toBeUndefined();
+    });
+
+    it('two synced lamps share the start, an unsynced one says clock: false', async () => {
+      const t = await harness();
+      const { a, b } = await trio(t);
+      const d = await t.addFake({ deviceId: 'dddddddddddd', name: 'Delta' });
+      d.state.scenes.set('Movie', {});
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }, { lamp: 'Beta', scene: 'Movie' }, { lamp: 'Delta', scene: 'Movie' }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(typeof a.state.activations[0]!.startAt).toBe('number');
+      expect(b.state.activations[0]!.startAt).toBe(a.state.activations[0]!.startAt);
+      expect(r.results[0]).not.toHaveProperty('clock');
+      expect(r.results[1]).not.toHaveProperty('clock');
+      expect(r.results[2]).toMatchObject({ ok: true, lamp: 'Delta', clock: false });
+    });
+
+    it('a start look the lamp cannot show is not a missing scene', async () => {
+      const t = await harness();
+      const { a } = await trio(t);
+      a.state.scenes.set('Movie', { script: 'nope' });
+      await put(t, [{ lamp: 'Alpha', scene: 'Movie' }]);
+      const r = await t.call('play_start', { name: 'P' });
+      expect(r.results[0]).toMatchObject({ ok: false, reason: 'scene cannot start: no such script' });
     });
 
     it('a single scene entry starts at once', async () => {
@@ -217,8 +298,7 @@ describe('play tools', () => {
       await b.close();
       const r = await t.call('play_start', { name: 'P' });
       expect(r.results[1].ok).toBe(false);
-      expect(typeof r.results[1].reason).toBe('string');
-      expect(r.results[1].reason.length).toBeGreaterThan(0);
+      expect(r.results[1].reason).toMatch(/unreachable/);
       expect(r.results[0].ok).toBe(true);
       expect(r.results[2].ok).toBe(true);
       expect(a.state.activations).toHaveLength(1);
@@ -239,6 +319,32 @@ describe('play tools', () => {
       await x.close();
       const r2 = await t.call('play_start', { name: 'S' });
       expect(r2.results[0]).toMatchObject({ ok: true, lamp: 'Yankee' });
+      expect(y.state.activations).toHaveLength(1);
+    });
+
+    it('a swarm reports the first failure that is not "unreachable"', async () => {
+      const t = await harness();
+      const x = await t.addFake({ deviceId: 'xxxxxxxxxxxx', name: 'Xray', swarmId: 's1' });
+      await t.addFake({ deviceId: 'yyyyyyyyyyyy', name: 'Yankee', swarmId: 's1' });
+      x.state.scenes.set('Cozy', {});
+      await t.call('play_put', { name: 'S', entries: [{ swarm: 's1', scene: 'Cozy' }] });
+      await x.close();
+      const r = await t.call('play_start', { name: 'S' });
+      expect(r.results[0]).toMatchObject({ ok: false, reason: 'scene missing on lamp' });
+    });
+
+    it('a swarm member whose AI key lacks control is skipped', async () => {
+      const t = await harness();
+      const x = await t.addFake({ deviceId: 'xxxxxxxxxxxx', name: 'Xray', swarmId: 's1', role: 'ai', perms: ['scenes', 'swarm'] });
+      const y = await t.addFake({ deviceId: 'yyyyyyyyyyyy', name: 'Yankee', swarmId: 's1' });
+      x.state.scenes.set('Cozy', {}); y.state.scenes.set('Cozy', {});
+      await t.call('play_put', { name: 'S', entries: [{ swarm: 's1', scene: 'Cozy' }] });
+      expect(t.registry.list().map((l) => l.swarmId)).toEqual(['s1', 's1']);
+      const mark = x.state.requests.length;
+      const r = await t.call('play_start', { name: 'S' });
+      expect(r.results[0]).toMatchObject({ ok: true, lamp: 'Yankee' });
+      expect(x.state.requests.slice(mark).filter((q) => q.method !== 'GET')).toEqual([]);
+      expect(x.state.activations).toHaveLength(0);
       expect(y.state.activations).toHaveLength(1);
     });
 

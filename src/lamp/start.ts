@@ -53,3 +53,15 @@ export async function startScene(c: LampClient, name: string, o: { startAt?: num
     ...(r?.power !== undefined ? { power: r.power } : {}),
   };
 }
+
+/**
+ * What a start result reports: `timed` as the lamp said, and `clock: false` when more than one start
+ * request went out in this call (`shared`) and the lamp did not answer `clock: true` — it started on
+ * arrival, not at the shared moment (no time, or firmware without `clock` in its answer).
+ */
+export function startReport(r: SceneStart, shared: boolean): { timed?: boolean; clock?: false } {
+  return {
+    ...(r.timed !== undefined ? { timed: r.timed } : {}),
+    ...(shared && r.clock !== true ? { clock: false as const } : {}),
+  };
+}

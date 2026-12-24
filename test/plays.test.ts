@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlayStore, targetKey, type PlayEntry } from '../src/store/plays';
@@ -98,7 +98,7 @@ describe('PlayStore', () => {
     const s = new PlayStore(d);
     expect(s.list()).toEqual([]);
     expect(s.get('x')).toBeUndefined();
-    s.put('A', entries());
+    expect(s.put('A', entries()).movedAside).toBe('plays.unreadable.json');
     expect(s.list().map((p) => p.name)).toEqual(['A']);
     expect(readFileSync(join(d, 'plays.unreadable.json'), 'utf8')).toBe('{broken');
   });
@@ -109,7 +109,51 @@ describe('PlayStore', () => {
     writeFileSync(join(d, 'plays.json'), bad);
     const s = new PlayStore(d);
     expect(s.list()).toEqual([]);
-    expect(s.delete('A')).toBe(false);
+    expect(s.unreadable()).toBe(true);
+    expect(s.put('B', []).movedAside).toBe('plays.unreadable.json');
     expect(readFileSync(join(d, 'plays.unreadable.json'), 'utf8')).toBe(bad);
+    expect(s.unreadable()).toBe(false);
+  });
+
+  it('a missing file is no Plays, not unreadable', () => {
+    const d = tmp();
+    const s = new PlayStore(d);
+    expect(s.unreadable()).toBe(false);
+    expect(s.put('A', []).movedAside).toBeUndefined();
+    expect(s.put('B', []).movedAside).toBeUndefined();
+  });
+
+  it('rethrows any other read error and moves or writes nothing', () => {
+    const d = tmp();
+    mkdirSync(join(d, 'plays.json'));
+    const s = new PlayStore(d);
+    expect(() => s.list()).toThrow(/EISDIR/);
+    expect(() => s.get('A')).toThrow(/EISDIR/);
+    expect(() => s.unreadable()).toThrow(/EISDIR/);
+    expect(() => s.put('A', entries())).toThrow(/EISDIR/);
+    expect(() => s.delete('A')).toThrow(/EISDIR/);
+    expect(readdirSync(d)).toEqual(['plays.json']);
+  });
+
+  it('never replaces an earlier backup', () => {
+    const d = tmp();
+    const s = new PlayStore(d);
+    writeFileSync(join(d, 'plays.unreadable.json'), 'first');
+    for (const [i, text] of ['{two', '{three'].entries()) {
+      writeFileSync(join(d, 'plays.json'), text);
+      expect(s.put('A', []).movedAside).toBe(`plays.unreadable-${i + 2}.json`);
+    }
+    expect(readFileSync(join(d, 'plays.unreadable.json'), 'utf8')).toBe('first');
+    expect(readFileSync(join(d, 'plays.unreadable-2.json'), 'utf8')).toBe('{two');
+    expect(readFileSync(join(d, 'plays.unreadable-3.json'), 'utf8')).toBe('{three');
+  });
+
+  it('delete on an unreadable file finds nothing and moves nothing', () => {
+    const d = tmp();
+    writeFileSync(join(d, 'plays.json'), '{broken');
+    const s = new PlayStore(d);
+    expect(s.delete('A')).toBe(false);
+    expect(readdirSync(d)).toEqual(['plays.json']);
+    expect(readFileSync(join(d, 'plays.json'), 'utf8')).toBe('{broken');
   });
 });
