@@ -3,7 +3,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type { Registry } from '../lamp/registry';
 import type { Discovered } from '../lamp/discovery';
 import type { Need } from '../lamp/access';
-import { LampHttpError } from '../lamp/errors';
+import { LampHttpError, storageFullMessage } from '../lamp/errors';
 import type { FleetLamp } from '../store/fleet';
 import { scrub } from '../util/scrub';
 import type { Confirmations } from './confirm';
@@ -47,6 +47,8 @@ export function failure(reason: string): CallToolResult {
 }
 
 export function errorText(e: unknown): string {
+  const full = e instanceof LampHttpError ? storageFullMessage(e.status, e.body) : undefined;
+  if (full) return full;
   return scrub(e instanceof Error ? e.message : String(e));
 }
 

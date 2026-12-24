@@ -101,7 +101,7 @@ describe('plugin packaging', () => {
 
   it('every skill has a description; the expected skills exist', () => {
     const skills = readdirSync(join(skillsDir));
-    expect(skills.sort()).toEqual(['compose-effect', 'draw-image', 'fleet-ota', 'lamp-access', 'scenes']);
+    expect(skills.sort()).toEqual(['compose-effect', 'draw-image', 'fleet-ota', 'lamp-access', 'plays', 'scenes']);
     for (const s of skills) {
       const fm = frontmatter(join(skillsDir, s, 'SKILL.md'));
       expect(fm.description, s).toBeTruthy();

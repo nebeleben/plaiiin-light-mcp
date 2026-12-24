@@ -4,6 +4,7 @@
  */
 import type { LampClient } from '../lamp/client';
 import { listing, present, putSource, putTunes } from '../lamp/scripts';
+import { looks } from '../lamp/timeline';
 
 /** A saved lamp state (firmware docs/protocol.md "Scenes"); every field optional. */
 export interface SceneDoc {
@@ -75,26 +76,52 @@ export async function copyImage(c: LampClient, img: ImagePayload): Promise<strin
   }
 }
 
+/** The image `id` names in `images`, if any (own keys only: ids come from lamps and library files). */
+export function imageFor(images: Record<string, ImagePayload> | undefined, id: unknown): ImagePayload | undefined {
+  return images && typeof id === 'string' && Object.hasOwn(images, id) ? images[id] : undefined;
+}
+
 /**
- * Write a scene to a lamp with a `w`×`h` grid. Its script travels along; its image is re-saved on the
- * target and the scene rewritten to the new id — or, when the image is for another grid (or its pixels
- * aren't available), left out with a warning. The scene is written without power (`on`).
+ * Write a scene to a lamp with a `w`×`h` grid. The scripts its looks (the start look and every cue)
+ * name travel along, each once and the start look's first: one the start look names must arrive, one
+ * named only by cues may be missing (the lamp skips that part of the cue) and only gives a warning. Each image is re-saved on
+ * the target once and every look naming it rewritten to the new id — or, when it is for another grid
+ * (or its pixels aren't available), left out of those looks with a warning. The scene is written
+ * without the scene-level power (`on`); a cue keeps its own. `p.scene` is not changed.
  * Returns the warnings.
  */
 export async function copyScene(
   c: LampClient, grid: { w: number; h: number },
-  p: { name: string; scene: SceneDoc; script?: ScriptPayload; image?: ImagePayload },
+  p: { name: string; scene: SceneDoc; scripts?: ScriptPayload[]; images?: Record<string, ImagePayload> },
 ): Promise<string[]> {
   const warnings: string[] = [];
-  const { on: _power, ...scene } = p.scene;
-  if (p.script) await copyScript(c, p.script);
-  if (scene.image === null) delete scene.image;
-  if (scene.image !== undefined) {
-    if (p.image && p.image.w === grid.w && p.image.h === grid.h) {
-      scene.image = await copyImage(c, p.image);
+  const { on: _power, ...scene } = structuredClone(p.scene);
+  const all = looks(scene);
+  const scripts = p.scripts ?? [];
+  // The start look's script first: if it fails, the copy fails before any cue script was written.
+  const ordered = [...scripts.filter((s) => s.name === scene.script), ...scripts.filter((s) => s.name !== scene.script)];
+  for (const s of ordered) {
+    if (scene.script === s.name) { await copyScript(c, s); continue; }
+    try {
+      await copyScript(c, s);
+    } catch (e) {
+      const why = s.source === undefined ? "isn't on this lamp" : `not copied (${(e as Error).message})`;
+      for (const { where, look } of all) if (look.script === s.name) warnings.push(`${where}: effect ${s.name} ${why}`);
+    }
+  }
+  const saved = new Map<string, string>();
+  for (const { where, look } of all) {
+    if (look.image === null) delete look.image;
+    if (look.image === undefined) continue;
+    const img = imageFor(p.images, look.image);
+    if (img && img.w === grid.w && img.h === grid.h) {
+      const id = look.image as string;
+      if (!saved.has(id)) saved.set(id, await copyImage(c, img));
+      look.image = saved.get(id);
     } else {
-      warnings.push(p.image ? `image not copied (needs a ${p.image.w}×${p.image.h} lamp)` : 'image not copied');
-      delete scene.image;
+      const why = img ? `image not copied (needs a ${img.w}×${img.h} lamp)` : 'image not copied';
+      warnings.push(look === scene ? why : `${where}: ${why}`);
+      delete look.image;
     }
   }
   await c.send('PUT', `/api/scenes/${enc(p.name)}`, scene);

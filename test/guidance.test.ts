@@ -43,6 +43,12 @@ describe('guidance', () => {
     }
   });
 
+  it('the scenes guide explains timed scenes, the plays guide explains Plays', () => {
+    for (const w of ['cues', 'loop', 'timedScenes', 'clock: false']) expect(text('scenes'), w).toContain(w);
+    for (const w of ['play_put', 'play_start', 'plays_list', 'play_delete', 'clock: false']) expect(text('plays'), w).toContain(w);
+    expect(client.getInstructions()).toContain('Plays');
+  });
+
   it('with guidance: one prompt per skill, returning its text', async () => {
     const { prompts } = await client.listPrompts();
     expect(prompts.map((p) => p.name).sort()).toEqual(SKILLS.map((s) => s.name).sort());

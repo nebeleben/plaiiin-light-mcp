@@ -15,6 +15,7 @@ import composeEffect from '../skills/compose-effect/SKILL.md?raw';
 import drawImage from '../skills/draw-image/SKILL.md?raw';
 import fleetOta from '../skills/fleet-ota/SKILL.md?raw';
 import lampAccess from '../skills/lamp-access/SKILL.md?raw';
+import plays from '../skills/plays/SKILL.md?raw';
 import scenes from '../skills/scenes/SKILL.md?raw';
 
 export interface Skill { name: string; description: string; text: string }
@@ -33,6 +34,7 @@ export const SKILLS: ReadonlyArray<Skill> = [
   parse('draw-image', drawImage),
   parse('fleet-ota', fleetOta),
   parse('lamp-access', lampAccess),
+  parse('plays', plays),
   parse('scenes', scenes),
 ];
 
@@ -40,7 +42,7 @@ export const skillUri = (name: string): string => `plaiiin-lamps://skills/${name
 
 /** One sentence for the server instructions, so the model knows the guides exist. */
 export const GUIDANCE_INSTRUCTIONS =
-  ' Guides for the common jobs (composing an effect, drawing, scenes, firmware updates, access) are available ' +
+  ' Guides for the common jobs (composing an effect, drawing, scenes and timed scenes, Plays, firmware updates, access) are available ' +
   `through the lamps_guide tool (also as prompts, and as resources under ${skillUri('')}) — read the matching ` +
   'one before starting such a job.';
 

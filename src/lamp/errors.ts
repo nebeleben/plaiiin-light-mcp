@@ -11,6 +11,15 @@ export class LampHttpError extends Error {
   }
 }
 
+/** What to tell the user when a save did not fit (the lamp answers 507 when
+ *  its storage is full or it holds its most scenes); undefined otherwise. */
+export function storageFullMessage(status: number, body: string): string | undefined {
+  if (status !== 507) return undefined;
+  return body.includes('scene limit')
+    ? 'The lamp holds as many scenes as it can. Delete a scene on it, then try again.'
+    : "The lamp's storage is full. Delete an effect, scene or image on it, then try again.";
+}
+
 /** No (timely) answer: refused, unreachable, reset, or timed out. */
 export class LampUnreachable extends Error {
   constructor(message: string) {

@@ -50446,6 +50446,10 @@ var LampHttpError = class extends Error {
   status;
   body;
 };
+function storageFullMessage(status, body) {
+  if (status !== 507) return void 0;
+  return body.includes("scene limit") ? "The lamp holds as many scenes as it can. Delete a scene on it, then try again." : "The lamp's storage is full. Delete an effect, scene or image on it, then try again.";
+}
 var LampUnreachable = class extends Error {
   constructor(message) {
     super(scrub(message));
@@ -59226,10 +59230,13 @@ var SKILL_default2 = '---\nname: draw-image\ndescription: Use when the user want
 var SKILL_default3 = "---\nname: fleet-ota\ndescription: Use when the user asks whether their PlaiiinLight lamps are up to date, or wants lamp firmware updated (one lamp or the whole fleet) \u2014 firmware_check first, one lamp first, explicit confirmation before every update.\n---\n\n# Firmware updates for PlaiiinLight lamps\n\nFirmware comes from the newest PlaiiinLight release on GitHub. The server picks the build for each\nlamp's form and chip, verifies it against the release's `SHA256SUMS` (a release without one is\nrefused) and installs it over the network.\n\n## Always in this order\n\n1. **`firmware_check`** with `lamps: \"all\"` (or the lamps the user named). Per lamp you get\n   `current`, `latest`, `update: true` with the `asset`, `upToDate`, or a `reason` (e.g. \"no build\n   for <form>/<target>\", or firmware too old to report its form \u2014 those need the PlaiiinLight app).\n   Show the user a short table. Never call `firmware_update` without a check first.\n2. **One lamp first.** Suggest the least important lamp. Call `firmware_update` with just that lamp\n   and no `confirm`: it returns `{needsConfirmation, summary, confirm}` listing `current \u2192 new`.\n   Show the summary, say that the lamp reboots and is unavailable for up to a minute, and **wait\n   for an explicit yes**. Then repeat the identical call with `confirm`.\n3. The tool uploads, waits for the lamp to come back on the new version (\u2264 90 s) and returns\n   `{ok: true, from, to, verified}`. Check with the user that the lamp works (`lamp_state`, or ask\n   them to look).\n4. **Then the rest** \u2014 again: call without `confirm`, show the summary, wait for yes, call with\n   `confirm`. Lamps are updated one at a time; the first failure stops the run and later lamps are\n   reported `skipped`. On a failure stop and report the reason; don't retry blindly.\n\nConfirmation tokens are valid for 120 s and bound to the exact arguments \u2014 if the user takes\nlonger or changes the lamp list, call again without `confirm` for a fresh summary.\n\n## Access\n\n`firmware_check` only reads. `firmware_update` needs admin (an unpaired lamp) or an AI key with the\n`ota` permission. `ota` is effectively full control of a lamp (new firmware can read every secret on\nit), so owners often leave it off \u2014 then the user updates that lamp in the PlaiiinLight app\ninstead. Don't ask for `ota` casually.\n\n## Never\n\nNever update several lamps in one go without having done one first, never pass `confirm` without\nthe user's yes in this conversation, and never try to downgrade or flash files from elsewhere \u2014 the\ntool only installs the newest release.\n";
 
 // raw:skills/lamp-access/SKILL.md
-var SKILL_default4 = '---\nname: lamp-access\ndescription: Use when a PlaiiinLight lamp tool is refused ("not permitted by this lamp\'s AI key", "needs <perm>", key revoked), when a lamp is paired and must be added, or when the user asks how to give the assistant access to a lamp or what an AI access key allows.\n---\n\n# Access to PlaiiinLight lamps\n\nEach lamp in the fleet has one access level on this computer (`lamps_list` shows `role`, and for AI\nkeys `perms`, `maxBrightness`, `onlyWhenOn`):\n\n- **admin** \u2014 an unpaired lamp (no owner yet): everything. `lamps_discover` adds these by itself.\n- **ai** \u2014 an AI access key the owner made for an AI assistant: exactly the permissions they granted.\n- **creator / user** \u2014 an ordinary share key (see "Older firmware").\n\n## Adding a paired lamp: an AI access key\n\n`lamps_discover` lists paired lamps it can\'t use under `needsKey`. The owner creates a key in the\nPlaiiinLight app (firmware 2.8.0 or newer):\n\n1. **Share** tab \u2192 **New Share** \u2192 pick the lamp.\n2. **Access: AI** ("For an AI assistant such as Claude").\n3. Choose the permissions (below), optionally **Limit brightness** and **Only while the lamp is on**.\n4. Create \u2192 the app shows a QR code and a link (on Linux/Windows: **Copy link**).\n\nThen add it **without the key passing through the chat**:\n\n- Preferred (macOS): the user copies the link, you call `lamp_add_shared` with `fromClipboard: true`.\n- Or: the user saves/screenshots the QR code and gives you the file path \u2192 `lamp_add_shared` with\n  `qrImagePath`.\n- Only if neither works: the user pastes the link and you pass it as `url`.\n\nShare links are always `http://` (lamps serve plain http on the LAN); an `https://` link is refused.\nAsk the user for the `http://` link the app shows.\n\nThe key goes into the macOS Keychain (on other systems a `secrets.json` readable only by the user)\nand is never returned. **Never ask the user to paste a key into the chat if another way works,\nnever repeat, print or log a key or share link**, and never write one into a file.\n\n## What each permission allows\n\n| Permission | Allows |\n|---|---|\n| `control` | power, colour, brightness, mode, play/next/prev/stop, activating scenes |\n| `effects` | upload/delete effect scripts, validate/compile, set tunes |\n| `images` | draw, save, show, label, delete images |\n| `scenes` | create, capture, overwrite, delete scenes (activating is `control`) |\n| `stream` | live streaming \u2014 a stream can also switch the lamp on and off |\n| `ota` | firmware updates \u2014 **effectively full control**: new firmware can read every secret on the lamp. Suggest it only when the user wants the assistant to update firmware. |\n| `rename` | rename the lamp (it restarts) |\n| `swarm` | read which swarm the lamp is in (never join/leave) |\n\nReads (state, effects list, images, scenes, info) always work with any key. Pairing, keys, Wi-Fi,\nMQTT, limits, grid, orientation, Bluetooth, the lamp\'s AI provider key and factory reset can never be\ngranted \u2014 this server has no tools for them. `maxBrightness` caps brightness set through this key (the result shows the applied value);\n`onlyWhenOn` refuses everything but reads and power while the lamp is off.\n\n## When a tool is refused\n\nThe reason names the missing permission, e.g. `not permitted by this lamp\'s AI key (needs effects)`.\nTell the user which permission is missing and that the owner can add it in the app (Share tab \u2192\nthe AI key \u2192 Edit; no new key needed). **Never try to work around a refusal** (another tool, another\nlamp in the swarm, streaming instead of uploading). "The lamp no longer accepts the stored key" means\nit was revoked or deleted: the user needs a new share link; offer `lamp_forget` for the old entry.\n\n## Older firmware (< 2.8.0)\n\nLamps before 2.8.0 have no AI keys. The owner can share a **creator** key instead (Share \u2192 New\nShare \u2192 Access: Creator) and you add it the same way. Creator covers control, effects, images and\nscenes; a **user** key covers control, tunes and activating scenes. Firmware updates, rename and\nswarm membership need the owner (admin) \u2014 or updating the lamp to 2.8.0+ in the app and then an AI\nkey.\n\n## Confirmations\n\n`lamp_forget` and `lamp_rename` are two-step: show the `summary` to the user and wait for an\nexplicit yes before calling again with `confirm`. Forgetting only removes the lamp from this\ncomputer; revoking the key is done in the app.\n';
+var SKILL_default4 = '---\nname: lamp-access\ndescription: Use when a PlaiiinLight lamp tool is refused ("not permitted by this lamp\'s AI key", "needs <perm>", key revoked), when a lamp is paired and must be added, or when the user asks how to give the assistant access to a lamp or what an AI access key allows.\n---\n\n# Access to PlaiiinLight lamps\n\nEach lamp in the fleet has one access level on this computer (`lamps_list` shows `role`, and for AI\nkeys `perms`, `maxBrightness`, `onlyWhenOn`):\n\n- **admin** \u2014 an unpaired lamp (no owner yet): everything. `lamps_discover` adds these by itself.\n- **ai** \u2014 an AI access key the owner made for an AI assistant: exactly the permissions they granted.\n- **creator / user** \u2014 an ordinary share key (see "Older firmware").\n\n## Adding a paired lamp: an AI access key\n\n`lamps_discover` lists paired lamps it can\'t use under `needsKey`. The owner creates a key in the\nPlaiiinLight app (firmware 2.8.0 or newer):\n\n1. **Share** tab \u2192 **New Share** \u2192 pick the lamp.\n2. **Access: AI** ("For an AI assistant such as Claude").\n3. Choose the permissions (below), optionally **Limit brightness** and **Only while the lamp is on**.\n4. Create \u2192 the app shows a QR code and a link (on Linux/Windows: **Copy link**).\n\nThen add it **without the key passing through the chat**:\n\n- Preferred (macOS): the user copies the link, you call `lamp_add_shared` with `fromClipboard: true`.\n- Or: the user saves/screenshots the QR code and gives you the file path \u2192 `lamp_add_shared` with\n  `qrImagePath`.\n- Only if neither works: the user pastes the link and you pass it as `url`.\n\nShare links are always `http://` (lamps serve plain http on the LAN); an `https://` link is refused.\nAsk the user for the `http://` link the app shows.\n\nThe key goes into the macOS Keychain (on other systems a `secrets.json` readable only by the user)\nand is never returned. **Never ask the user to paste a key into the chat if another way works,\nnever repeat, print or log a key or share link**, and never write one into a file.\n\n## What each permission allows\n\n| Permission | Allows |\n|---|---|\n| `control` | power, colour, brightness, mode, play/next/prev/stop, activating scenes, starting Plays |\n| `effects` | upload/delete effect scripts, validate/compile, set tunes |\n| `images` | draw, save, show, label, delete images |\n| `scenes` | create, capture, overwrite, delete scenes (activating is `control`) |\n| `stream` | live streaming \u2014 a stream can also switch the lamp on and off |\n| `ota` | firmware updates \u2014 **effectively full control**: new firmware can read every secret on the lamp. Suggest it only when the user wants the assistant to update firmware. |\n| `rename` | rename the lamp (it restarts) |\n| `swarm` | read which swarm the lamp is in (never join/leave) |\n\nReads (state, effects list, images, scenes, info) always work with any key. Pairing, keys, Wi-Fi,\nMQTT, limits, grid, orientation, Bluetooth, the lamp\'s AI provider key and factory reset can never be\ngranted \u2014 this server has no tools for them. `maxBrightness` caps brightness set through this key (the result shows the applied value);\n`onlyWhenOn` refuses everything but reads and power while the lamp is off.\n\n## When a tool is refused\n\nThe reason names the missing permission, e.g. `not permitted by this lamp\'s AI key (needs effects)`.\nTell the user which permission is missing and that the owner can add it in the app (Share tab \u2192\nthe AI key \u2192 Edit; no new key needed). **Never try to work around a refusal** (another tool, another\nlamp in the swarm, streaming instead of uploading). "The lamp no longer accepts the stored key" means\nit was revoked or deleted: the user needs a new share link; offer `lamp_forget` for the old entry.\n\n## Older firmware (< 2.8.0)\n\nLamps before 2.8.0 have no AI keys. The owner can share a **creator** key instead (Share \u2192 New\nShare \u2192 Access: Creator) and you add it the same way. Creator covers control, effects, images and\nscenes; a **user** key covers control, tunes and activating scenes. Firmware updates, rename and\nswarm membership need the owner (admin) \u2014 or updating the lamp to 2.8.0+ in the app and then an AI\nkey.\n\n## Confirmations\n\n`lamp_forget` and `lamp_rename` are two-step: show the `summary` to the user and wait for an\nexplicit yes before calling again with `confirm`. Forgetting only removes the lamp from this\ncomputer; revoking the key is done in the app.\n';
+
+// raw:skills/plays/SKILL.md
+var SKILL_default5 = '---\nname: plays\ndescription: Use when the user wants several PlaiiinLight lamps set with one command \u2014 a Play ("movie night", "all to the party look", "everything off except the hall") \u2014 or wants to create, change, start or delete one, with the plaiiin-lamps play tools.\n---\n\n# Plays: several lamps, one command\n\nA **Play** is a named list of entries. Each entry names one **lamp** or one **swarm** and what it\ndoes: show a **scene** stored on it, or switch **off**. Lamps without an entry are left alone.\nStarting a Play switches the lamps of its scene entries on and, when there are two or more scene\nentries, starts them together at one shared moment (so timed scenes run in step); `off` entries\nswitch off.\n\nPlays are kept on this computer, for this assistant (`plays.json` next to the fleet). They are\nseparate from the Theater tab of the apps: a Play made here does not appear there, and the other\nway round. A Play only points at scenes by name \u2014 the scenes themselves live on the lamps (scenes\nskill).\n\n## Tools\n\n- `plays_list` \u2014 every Play with its entries, alphabetically. An entry is `{lamp, deviceId}` or\n  `{swarm}` plus `{scene}` or `{off: true}`. An entry with a `problem` ("lamp not known to this\n  assistant", "swarm has no known member") cannot run until the fleet is fixed. Makes no lamp request.\n  `unreadable: "plays.json"` means the file exists but cannot be read as Plays: it is kept, and the\n  next `play_put` moves it aside and names the backup in `movedAside` \u2014 tell the user both.\n- `play_put` \u2014 `{name, entries, confirm?}`; each entry has exactly one of `lamp` (name or deviceId)\n  and `swarm` (a swarm id), and exactly one of `scene` (a scene name) and `off: true`. Creates the\n  Play or replaces the one of that name.\n- `play_start` \u2014 `{name}`. Needs `control` on the lamps it sends to.\n- `play_delete` \u2014 `{name, confirm?}`, always two-step.\n\nNames are 1\u201364 characters, unique without regard to case; a Play has up to 64 entries, at most\none per lamp or swarm.\n\n## Building a Play\n\n1. `lamps_list` for lamp names, `swarms_list` for swarm ids (a swarm entry means every lamp of that\n   swarm; use it instead of listing members one by one).\n2. `scenes_list` per lamp to see which scene names exist where. A swarm\'s members mirror scenes by\n   name, but each needs its own copy of the scene (scenes skill: `scene_copy`).\n3. `play_put` with the entries:\n\n```json\n{ "name": "Movie night",\n  "entries": [ { "lamp": "tower", "scene": "Movie" },\n               { "swarm": "a1b2c3", "scene": "Cozy" },\n               { "lamp": "strip", "off": true } ] }\n```\n\nAfter saving, `play_put` asks the lamps whether they have the named scene and returns `warnings`\nfor those that lack it or could not be asked ("tower: no scene Movie"). The Play is saved anyway;\npass the warnings on and offer to create or copy the scene.\n\nTo change a Play, read it with `plays_list`, edit and write the whole Play back with `play_put`.\nTo rename one, `play_put` it under the new name and `play_delete` the old one.\n\n## Starting a Play\n\n`play_start` returns `{play, results}`, one result per entry, and one failing entry never stops\nthe others:\n\n- `{target, ok: true, lamp}` \u2014 `lamp` is the one that got the request (for a swarm, one member; the\n  swarm relays it).\n- `timed: true` \u2014 that scene runs a timeline.\n- `clock: false` \u2014 that lamp started on arrival instead of at the shared moment, a little off the\n  others: it has no time (time sync, the app\'s Time tab \u2014 an AI key cannot switch it on) or its\n  firmware is older than 2.10. It is still a success; tell the user.\n- `{target, ok: false, reason}` \u2014 for example "lamp not known to this assistant", "swarm has no\n  known member", "scene missing on lamp", "scene cannot start: no such script" (its start look\n  needs an effect or image the lamp lacks), an unreachable lamp ("192.168.1.20:80 unreachable \u2026",\n  naming its address), or a refusal naming the missing permission. Report which entries failed and\n  why; do not retry with another tool.\n\nA Play never writes a scene, effect or image to a lamp; it only starts what is already there.\n\n## Confirmations and access\n\n`play_put` over an existing Play with different entries, and every `play_delete`, first return\n`{needsConfirmation, summary, confirm}`. Show the summary to the user, wait for an explicit yes, then\nrepeat the identical call with `confirm`. Never pass `confirm` on your own. Starting a Play needs no\nconfirmation.\n\nStarting needs `control` on each lamp (AI keys; user or higher otherwise). Keeping Plays needs\nnothing: they are only a list on this computer. A refusal names the missing permission \u2014 tell the\nuser (lamp-access skill).\n';
 
 // raw:skills/scenes/SKILL.md
-var SKILL_default5 = '---\nname: scenes\ndescription: Use when the user wants to save, recall, edit, copy or delete a scene ("mood", "preset", "good night look") on PlaiiinLight lamps, or to sync scenes between lamps or swarms \u2014 with the plaiiin-lamps scene tools.\n---\n\n# Scenes on PlaiiinLight lamps\n\nA **scene** is a named snapshot stored on the lamp (up to 32 per lamp), recalled in one call by\nevery app, Home Assistant, the swarm and you. Its document has optional fields \u2014 an absent field\nmeans "leave as is":\n\n```json\n{ "script": "blaze", "params": { "speed": 2 }, "image": "img-003",\n  "color": [255, 140, 40], "brightness": 120, "mode": "js" }\n```\n\n- `script` (an effect on that lamp) implies js mode; `image` (a saved image id **of that lamp**)\n  implies frame mode; `mode` is used only when neither is given (e.g. `api` + `color` = solid).\n- **Power is not part of a scene.** Activating leaves the lamp on or off; on an off lamp the content\n  shows at the next power-on. Capture never records power. Only write `on` when the user\n  explicitly wants a "good night" / "wake up" scene that switches power.\n- Names: 1\u201332 of letters, digits, `_`, `-`.\n\n## Tools\n\n- `scenes_list` \u2014 scenes with their documents and which one is `active`. `scene_get` \u2014 one document.\n- `scene_capture` \u2014 save what the lamp shows right now (effect + tunes, image, colour, brightness).\n  The easiest way: set the lamp up, then capture.\n- `scene_put` \u2014 write a document directly. The script must exist on the lamp; the image id must be\n  one of its saved images. More than 32 fails with "scene store full".\n- `scene_activate` \u2014 apply it (needs `control`). Lamps in one swarm mirror a scene: per swarm one\n  member gets the request and the others report `viaSwarm` \u2014 that is success, not a skip.\n- `scene_copy` \u2014 copy a scene from one lamp to others the way the apps\' swarm sync does:\n  - an uploaded script travels along (source + its tune values); a built-in script must already\n    exist on the target;\n  - the scene\'s image is saved on the target (deduped: an identical image is reused) and the copied\n    scene points at the target\'s new image id; a target with a different grid gets the scene\n    **without** the image plus a `warning` \u2014 say so;\n  - the copy is written without power.\n- `library_save_scene` / `library_push_scene` \u2014 keep a scene (with script and image pixels) on this\n  computer and write it to lamps later, with the same rules as `scene_copy`.\n- `scene_delete` \u2014 two-step, names the lamps that actually have it.\n\nUse `swarms_list` before copying across lamps: lamps already in one swarm share scenes by name\nwhen activated, but each still needs its own copy of the scene to exist.\n\n## Confirmations\n\nOverwriting a scene (put / capture / copy / push onto an existing name, or a copy that would replace\na different script of the same name) and every delete first return\n`{needsConfirmation, summary, confirm}`. Show the summary to the user, wait for an explicit yes, then\nrepeat the identical call with `confirm`. Never pass `confirm` on your own.\n\n## Access\n\nWriting, capturing and deleting need `scenes` on an AI key (creator or admin otherwise); activating\nneeds `control`. A refusal names the missing permission \u2014 tell the user (lamp-access skill).\n';
+var SKILL_default6 = '---\nname: scenes\ndescription: Use when the user wants to save, recall, edit, copy or delete a scene ("mood", "preset", "good night look", "sunrise that changes over time") on PlaiiinLight lamps, or to sync scenes between lamps or swarms \u2014 with the plaiiin-lamps scene tools.\n---\n\n# Scenes on PlaiiinLight lamps\n\nA **scene** is a named snapshot stored on the lamp (up to 32 per lamp), recalled in one call by\nevery app, Home Assistant, the swarm and you. Its document has optional fields \u2014 an absent field\nmeans "leave as is":\n\n```json\n{ "script": "blaze", "params": { "speed": 2 }, "image": "img-003",\n  "color": [255, 140, 40], "brightness": 120, "mode": "js" }\n```\n\n- `script` (an effect on that lamp) implies js mode; `image` (a saved image id **of that lamp**)\n  implies frame mode; `mode` is used only when neither is given (e.g. `api` + `color` = solid).\n- **Power is not part of a scene.** Activating leaves the lamp on or off; on an off lamp the content\n  shows at the next power-on. Capture never records power. Only write `on` when the user\n  explicitly wants a "good night" / "wake up" scene that switches power.\n- Names: 1\u201332 of letters, digits, `_`, `-`.\n\n## Tools\n\n- `scenes_list` \u2014 scenes with their documents and which one is `active`. `scene_get` \u2014 one document.\n- `scene_capture` \u2014 save what the lamp shows right now (effect + tunes, image, colour, brightness).\n  The easiest way: set the lamp up, then capture. Capture onto a timed scene is refused at once\n  ("scene has a timeline: capture to a new name"): capture to a new name.\n- `scene_put` \u2014 write a document directly. The script must exist on the lamp; the image id must be\n  one of its saved images. More than 32 fails with "scene store full".\n- `scene_activate` \u2014 apply it (needs `control`). Lamps in one swarm mirror a scene: per swarm one\n  member gets the request and the others report `viaSwarm` \u2014 that is success, not a skip. Power is\n  left alone unless you pass `on: true`. See "Timed scenes" for starting several lamps together.\n- `scene_copy` \u2014 copy a scene from one lamp to others the way the apps\' swarm sync does:\n  - an uploaded script travels along (source + its tune values); a built-in script must already\n    exist on the target;\n  - the scene\'s image is saved on the target (deduped: an identical image is reused) and the copied\n    scene points at the target\'s new image id; a target with a different grid gets the scene\n    **without** the image plus a `warning` \u2014 say so;\n  - the copy is written without power.\n- `library_save_scene` / `library_push_scene` \u2014 keep a scene (with script and image pixels, and those\n  of its cues) on this computer and write it to lamps later, with the same rules as `scene_copy`.\n- `scene_delete` \u2014 two-step, names the lamps that actually have it.\n\nUse `swarms_list` before copying across lamps: lamps already in one swarm share scenes by name\nwhen activated, but each still needs its own copy of the scene to exist.\n\n## Timed scenes\n\nA scene can change by itself over time. Besides its own look (the **start look**) it may carry:\n\n- `cues` \u2014 up to 16 looks. A cue has `at` (seconds after the start, above 0, at most 86400, rising\n  from cue to cue), an optional `fade` (seconds to glide from the previous look into this one,\n  0\u20133600) and any of the look fields above (`script`, `params`, `image`, `color`, `brightness`,\n  `mode`, `on`). An absent field means keep.\n- `loop` \u2014 seconds (1\u20133600) after which the timeline starts over. Without it the scene runs once and\n  stays on its last look.\n- `fade` on the scene \u2014 seconds (0\u20133600) to glide back to the start look at each repeat; it needs\n  `loop` and must end before the first cue.\n\n```json\n{ "color": [255, 80, 0], "brightness": 80, "loop": 60, "fade": 2,\n  "cues": [ { "at": 10, "fade": 3, "color": [0, 120, 255] },\n            { "at": 30, "script": "calm" } ] }\n```\n\nColour, brightness and numeric tunes glide over a `fade`; effect, image, mode and power cut at the\ncue\'s time. Other limits: 16 tunes (`params` entries) per look, 4 KB per document, and a cue with\n`params` needs its `script`. The lamp checks how the fields relate (times must rise, a cue must\nstart before the loop ends, a scene `fade` needs `loop` and must end before the first cue) and its\nmessage comes back as that lamp\'s `reason` \u2014 read it, fix the document, try again.\n\n- **The lamp must support it.** `scenes_list` returns `timedScenes`. When it is not `true`,\n  `scene_put` and the copy tools refuse a timed document for that lamp with "this lamp cannot play\n  timed scenes with its current firmware" \u2014 tell the user to update its firmware (fleet-ota skill).\n- **Change one by writing it back whole.** `scene_get`, edit, `scene_put` the whole document. A\n  document with none of `cues`, `loop` and `fade` removes a stored timeline (the tool adds the\n  `cues: []` the lamp needs), and the confirmation says so: "removes its timeline (N cues)" or\n  "replaces its timeline". Show it to the user \u2014 it is easy to lose a timeline that way.\n- **Capture is not for timed scenes.** `scene_capture` onto a scene that has a timeline fails at\n  once, before any confirmation; capture to a new name.\n- **Copies carry every cue\'s effect and image**, not only the start look\'s. A cue image that is for\n  another grid is left out of the copy with a `warning` naming the cue ("cue at 30 s: image not\n  copied \u2026"); a built-in effect that only a cue names and the target lacks also gives a `warning`\n  (the lamp skips that cue\'s effect and applies the rest of the cue). Pass the warnings on. A\n  missing built-in effect in the start look fails that lamp, as for a plain scene.\n- **Starting several lamps together.** `scene_activate` on two or more lamps or swarms (a swarm\n  counts once) reads one lamp\'s clock and starts them all at one shared moment about a second\n  ahead, so a timed scene runs in step. A result with `clock: false` means that lamp started on\n  arrival instead of at the shared moment, a little off the others: it has no time (time sync, the\n  app\'s Time tab \u2014 an AI key cannot switch it on) or its firmware is older than 2.10. It is still\n  a success; tell the user. A loop on lamps that have the time runs by the clock, so they stay in\n  step however long it runs. `timed: true` in a result means the scene runs a timeline.\n- **After writing a scene to several lamps of one swarm, wait about a second** before starting it,\n  so the swarm has settled.\n- **Watching and ending a run.** `lamp_state` shows the running `timeline` (position, length,\n  whether it loops, whether it still waits for its start). What ends a run: a change of colour,\n  brightness, effect, image, mode or a tune, streaming, and saving or deleting the scene. Power\n  does not (the timeline keeps moving while the lamp is off).\n\n## Confirmations\n\nOverwriting a scene (put / capture / copy / push onto an existing name, or a copy that would replace\na different script of the same name) and every delete first return\n`{needsConfirmation, summary, confirm}`. Show the summary to the user, wait for an explicit yes, then\nrepeat the identical call with `confirm`. Never pass `confirm` on your own.\n\n## Access\n\nWriting, capturing and deleting need `scenes` on an AI key (creator or admin otherwise); activating\nneeds `control`. A refusal names the missing permission \u2014 tell the user (lamp-access skill).\n';
 
 // src/guidance.ts
 function parse3(name, source2) {
@@ -59244,10 +59251,11 @@ var SKILLS = [
   parse3("draw-image", SKILL_default2),
   parse3("fleet-ota", SKILL_default3),
   parse3("lamp-access", SKILL_default4),
-  parse3("scenes", SKILL_default5)
+  parse3("plays", SKILL_default5),
+  parse3("scenes", SKILL_default6)
 ];
 var skillUri = (name) => `plaiiin-lamps://skills/${name}`;
-var GUIDANCE_INSTRUCTIONS = ` Guides for the common jobs (composing an effect, drawing, scenes, firmware updates, access) are available through the lamps_guide tool (also as prompts, and as resources under ${skillUri("")}) \u2014 read the matching one before starting such a job.`;
+var GUIDANCE_INSTRUCTIONS = ` Guides for the common jobs (composing an effect, drawing, scenes and timed scenes, Plays, firmware updates, access) are available through the lamps_guide tool (also as prompts, and as resources under ${skillUri("")}) \u2014 read the matching one before starting such a job.`;
 function registerGuidance(server2) {
   const names = SKILLS.map((s) => s.name);
   server2.registerTool("lamps_guide", {
@@ -59285,6 +59293,8 @@ function failure2(reason) {
   return result({ ok: false, reason: scrub(reason) }, true);
 }
 function errorText(e) {
+  const full = e instanceof LampHttpError ? storageFullMessage(e.status, e.body) : void 0;
+  if (full) return full;
   return scrub(e instanceof Error ? e.message : String(e));
 }
 function explain(e, lamp, need) {
@@ -59405,11 +59415,12 @@ async function fanout(ctx2, lamps, need, fn) {
     }
   }));
 }
-async function swarmFanout(ctx2, lamps, need, fn) {
+async function swarmFanout(ctx2, lamps, need, fn, prepare) {
   const targets = ctx2.registry.resolveTargets(lamps);
   const { lamps: fresh, unknown: unknown2 } = await refreshSwarms(ctx2, targets);
   const grouped = fresh.map((l) => unknown2.has(l.deviceId) ? { ...l, swarmId: null } : l);
   const out = /* @__PURE__ */ new Map();
+  const groups = [];
   await Promise.all([...swarmGroups(ctx2, grouped).values()].map(async (members2) => {
     const allowed = [];
     for (const l of members2) {
@@ -59417,6 +59428,10 @@ async function swarmFanout(ctx2, lamps, need, fn) {
       if (refused) out.set(l.deviceId, { lamp: l.name, deviceId: l.deviceId, ok: false, skipped: true, reason: refused });
       else allowed.push(l);
     }
+    if (allowed.length) groups.push(allowed);
+  }));
+  await prepare?.(groups);
+  await Promise.all(groups.map(async (allowed) => {
     for (let i = 0; i < allowed.length; i++) {
       const l = allowed[i];
       try {
@@ -60150,8 +60165,8 @@ function registerEffectsTools(server2, ctx2) {
     if (!r.ok) return result(r, true);
     const { src, tunes } = r;
     const existing = library.list("effects").includes(name) ? library.readEffect(name) : void 0;
-    const same2 = existing && existing.source === src && digest(existing.params ?? null) === digest(tunes ?? null);
-    if (existing && !same2) {
+    const same3 = existing && existing.source === src && digest(existing.params ?? null) === digest(tunes ?? null);
+    if (existing && !same3) {
       const ask = confirmContent(
         ctx2,
         "library_save_effect",
@@ -60164,7 +60179,7 @@ function registerEffectsTools(server2, ctx2) {
       if (ask) return result(ask);
     }
     library.writeEffect(name, src, tunes);
-    return result({ lamp: r.lamp, deviceId: r.deviceId, ok: true, name, replaced: !!existing && !same2, ...tunes ? { tunes } : {} });
+    return result({ lamp: r.lamp, deviceId: r.deviceId, ok: true, name, replaced: !!existing && !same3, ...tunes ? { tunes } : {} });
   }));
   server2.registerTool("library_push_effect", {
     title: "Push a library effect to lamps",
@@ -60538,6 +60553,35 @@ function registerFleetTools(server2, ctx2) {
 // src/tools/images.ts
 import { join as join6 } from "node:path";
 
+// src/lamp/timeline.ts
+var TIMED_UNSUPPORTED = "this lamp cannot play timed scenes with its current firmware";
+var cueList = (doc) => Array.isArray(doc.cues) ? doc.cues : [];
+function hasTimeline(doc) {
+  return cueList(doc).length > 0 || doc.loop !== void 0 || doc.fade !== void 0;
+}
+function mentionsTimeline(doc) {
+  return "cues" in doc || "loop" in doc || "fade" in doc;
+}
+var timelineOf = (doc) => ({ cues: cueList(doc), loop: doc.loop ?? null, fade: doc.fade ?? null });
+function timelineNote(stored, next) {
+  if (!stored || !hasTimeline(stored)) return void 0;
+  if (!hasTimeline(next)) {
+    const n = cueList(stored).length;
+    if (n > 0) return `removes its timeline (${n} ${n === 1 ? "cue" : "cues"})`;
+    return stored.loop !== void 0 ? `removes its timeline (loop of ${Number(stored.loop)} s)` : "removes its timeline";
+  }
+  return stable(timelineOf(stored)) === stable(timelineOf(next)) ? void 0 : "replaces its timeline";
+}
+async function canPlayTimed(c) {
+  const info = await c.get("/api");
+  return info.timedScenes === true;
+}
+function looks(doc) {
+  const out = [{ where: "start look", look: doc }];
+  for (const cue2 of cueList(doc)) out.push({ where: `cue at ${Number(cue2.at)} s`, look: cue2 });
+  return out;
+}
+
 // src/sync/copy.ts
 var enc3 = (n) => encodeURIComponent(n);
 var same = (a, b) => a.length === b.length && Buffer.from(a).equals(Buffer.from(b));
@@ -60580,17 +60624,40 @@ async function copyImage(c, img) {
     await restore();
   }
 }
+function imageFor(images, id) {
+  return images && typeof id === "string" && Object.hasOwn(images, id) ? images[id] : void 0;
+}
 async function copyScene(c, grid, p) {
   const warnings = [];
-  const { on: _power, ...scene } = p.scene;
-  if (p.script) await copyScript(c, p.script);
-  if (scene.image === null) delete scene.image;
-  if (scene.image !== void 0) {
-    if (p.image && p.image.w === grid.w && p.image.h === grid.h) {
-      scene.image = await copyImage(c, p.image);
+  const { on: _power, ...scene } = structuredClone(p.scene);
+  const all = looks(scene);
+  const scripts = p.scripts ?? [];
+  const ordered = [...scripts.filter((s) => s.name === scene.script), ...scripts.filter((s) => s.name !== scene.script)];
+  for (const s of ordered) {
+    if (scene.script === s.name) {
+      await copyScript(c, s);
+      continue;
+    }
+    try {
+      await copyScript(c, s);
+    } catch (e) {
+      const why = s.source === void 0 ? "isn't on this lamp" : `not copied (${e.message})`;
+      for (const { where, look } of all) if (look.script === s.name) warnings.push(`${where}: effect ${s.name} ${why}`);
+    }
+  }
+  const saved = /* @__PURE__ */ new Map();
+  for (const { where, look } of all) {
+    if (look.image === null) delete look.image;
+    if (look.image === void 0) continue;
+    const img = imageFor(p.images, look.image);
+    if (img && img.w === grid.w && img.h === grid.h) {
+      const id = look.image;
+      if (!saved.has(id)) saved.set(id, await copyImage(c, img));
+      look.image = saved.get(id);
     } else {
-      warnings.push(p.image ? `image not copied (needs a ${p.image.w}\xD7${p.image.h} lamp)` : "image not copied");
-      delete scene.image;
+      const why = img ? `image not copied (needs a ${img.w}\xD7${img.h} lamp)` : "image not copied";
+      warnings.push(look === scene ? why : `${where}: ${why}`);
+      delete look.image;
     }
   }
   await c.send("PUT", `/api/scenes/${enc3(p.name)}`, scene);
@@ -61114,15 +61181,66 @@ function registerOtaTools(server2, ctx2) {
 
 // src/tools/scenes.ts
 import { join as join8 } from "node:path";
+
+// src/lamp/start.ts
+async function sharedStart(probes, opts = {}) {
+  const { timeoutMs = 1e3, leadMs = 1e3, elapsedMs = () => performance.now() } = opts;
+  return new Promise((resolve) => {
+    let open2 = probes.length;
+    const timer = setTimeout(() => resolve(void 0), timeoutMs);
+    const finish = (v) => {
+      clearTimeout(timer);
+      resolve(v);
+    };
+    if (open2 === 0) return finish(void 0);
+    for (const probe of probes) {
+      probe().catch(() => null).then((now2) => {
+        if (typeof now2 === "number") {
+          const arrived = elapsedMs();
+          finish(Math.round(now2 + (elapsedMs() - arrived) + leadMs));
+        } else if (--open2 === 0) finish(void 0);
+      });
+    }
+  });
+}
+async function lampClock(c) {
+  const r = await c.get("/api/ntp");
+  return r.synced === true && typeof r.now === "number" && r.now > 0 ? r.now : null;
+}
+async function startScene(c, name, o) {
+  const body = {
+    ...o.startAt !== void 0 ? { startAt: o.startAt } : {},
+    ...o.on === true ? { on: true } : {}
+  };
+  const r = await c.send(
+    "POST",
+    `/api/scenes/${encodeURIComponent(name)}/activate`,
+    Object.keys(body).length ? body : void 0
+  );
+  if (o.on === true && r?.power === void 0) await c.send("POST", "/api/power", { on: true });
+  return {
+    ...r?.timed !== void 0 ? { timed: r.timed } : {},
+    ...r?.clock !== void 0 ? { clock: r.clock } : {},
+    ...r?.power !== void 0 ? { power: r.power } : {}
+  };
+}
+function startReport(r, shared) {
+  return {
+    ...r.timed !== void 0 ? { timed: r.timed } : {},
+    ...shared && r.clock !== true ? { clock: false } : {}
+  };
+}
+
+// src/tools/scenes.ts
 var READ5 = { minRole: "user" };
 var SCENES = { perm: "scenes", minRole: "creator" };
 var CONTROL3 = { perm: "control", minRole: "user" };
 var PER_LAMP4 = "Returns one result per lamp: `{lamp, ok: true, \u2026}` or `{lamp, ok: false, skipped?, reason}`.";
 var NEEDS_SCENES = "Needs the `scenes` permission on AI keys, creator or admin otherwise.";
-var CONFIRM_NOTE2 = "If a target already has a scene of that name (or, for a copy, a different script of the script's name), the first call returns {needsConfirmation, summary, confirm}: show the summary to the user and repeat the call with `confirm` only after they agree.";
+var CONFIRM_NOTE2 = "If a target already has a scene of that name (or, for a copy, a different script of the name of a script it carries), the first call returns {needsConfirmation, summary, confirm}: show the summary to the user and repeat the call with `confirm` only after they agree.";
 var sceneName = external_exports.string().regex(/^[A-Za-z0-9_-]{1,32}$/, "1\u201332 letters, digits, _ or -").describe("Scene name (1\u201332 letters, digits, _ or -)");
 var confirmArg3 = external_exports.string().optional().describe("Token from a previous needsConfirmation answer");
-var sceneDoc = external_exports.object({
+var lookShape = {
   on: external_exports.boolean().optional().describe('Power. Leave out: a scene does not change power (only set it for a deliberate "good night"/"wake up" scene)'),
   mode: external_exports.enum(["stream", "api", "js", "frame"]).optional(),
   script: external_exports.string().min(1).optional().describe("Effect name (implies js mode); must exist on the lamp"),
@@ -61130,6 +61248,17 @@ var sceneDoc = external_exports.object({
   image: external_exports.string().min(1).optional().describe("Saved image id (implies frame mode); ids are per lamp"),
   color: external_exports.array(external_exports.number().int().min(0).max(255)).length(3).optional().describe("[r, g, b] with 0\u2013255 each"),
   brightness: external_exports.number().int().min(0).max(255).optional()
+};
+var cue = external_exports.object({
+  at: external_exports.number().gt(0).max(86400).describe("Seconds after the scene starts; cues must rise (above 0, at most 86400)"),
+  fade: external_exports.number().min(0).max(3600).optional().describe("Seconds to glide from the previous look into this one (0\u20133600)"),
+  ...lookShape
+}).strict();
+var sceneDoc = external_exports.object({
+  ...lookShape,
+  fade: external_exports.number().min(0).max(3600).optional().describe("Seconds to glide back to the start look at each repeat (0\u20133600); needs `loop`"),
+  loop: external_exports.number().min(1).max(3600).optional().describe("Seconds after which the timeline starts over (1\u20133600)"),
+  cues: external_exports.array(cue).max(16).optional().describe("Timeline: up to 16 looks, each at a rising time in seconds; `[]` removes a stored timeline")
 }).strict().describe('Scene document; every field optional, an absent field means "leave as is"');
 var enc5 = (n) => encodeURIComponent(n);
 var ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -61141,69 +61270,108 @@ async function getScene(c, name) {
     throw e;
   }
 }
+async function scriptPayload(c, ls, name) {
+  if (!present(ls, name) || builtIn(ls, name)) return { name };
+  const params = await readTunes(c, name);
+  return { name, source: await c.getText(`/api/js/${enc5(name)}`), ...params ? { params } : {} };
+}
 async function readBundle(c, name) {
   const scene = await getScene(c, name);
   if (!scene) throw new Error(`no scene ${name} on this lamp`);
-  const bundle = { scene };
-  if (typeof scene.script === "string") {
-    const ls = await listing(c);
-    if (present(ls, scene.script) && !builtIn(ls, scene.script)) {
-      const params = await readTunes(c, scene.script);
-      bundle.script = { name: scene.script, source: await c.getText(`/api/js/${enc5(scene.script)}`), ...params ? { params } : {} };
-    } else bundle.script = { name: scene.script };
+  const bundle = { scene, scripts: [], images: {} };
+  let ls;
+  const tried = /* @__PURE__ */ new Set();
+  for (const { look } of looks(scene)) {
+    const { script, image } = look;
+    if (typeof script === "string" && !bundle.scripts.some((s) => s.name === script)) {
+      ls ??= await listing(c);
+      bundle.scripts.push(await scriptPayload(c, ls, script));
+    }
+    if (typeof image === "string" && !tried.has(image)) {
+      tried.add(image);
+      const img = await fetchImage(c, image).catch(() => void 0);
+      if (img) bundle.images[image] = img;
+    }
   }
-  if (typeof scene.image === "string") bundle.image = await fetchImage(c, scene.image).catch(() => void 0);
   return bundle;
 }
+var imageKey = (i) => ({ w: i.w, h: i.h, label: i.label ?? null, pixels: digest(Buffer.from(i.pixels).toString("base64")) });
 var bundleKey = (b) => ({
   scene: b.scene,
-  script: b.script ?? null,
-  image: b.image ? { w: b.image.w, h: b.image.h, label: b.image.label ?? null, pixels: digest(Buffer.from(b.image.pixels).toString("base64")) } : null
+  scripts: b.scripts,
+  images: Object.fromEntries(Object.entries(b.images).map(([id, i]) => [id, imageKey(i)]))
 });
 var sansPower = (s) => {
   const { on: _p, ...rest } = s;
   return rest;
 };
 var sameDoc = (a, b) => stable(a) === stable(b);
+async function expectedScene(c, grid, b) {
+  const doc = structuredClone(sansPower(b.scene));
+  const found = /* @__PURE__ */ new Map();
+  for (const { look } of looks(doc)) {
+    if (look.image === void 0) continue;
+    const img = imageFor(b.images, look.image);
+    if (!img || img.w !== grid.w || img.h !== grid.h) {
+      delete look.image;
+      continue;
+    }
+    const id = look.image;
+    if (!found.has(id)) found.set(id, await findSavedImage(c, img));
+    const there = found.get(id);
+    if (!there) return void 0;
+    look.image = there;
+  }
+  return doc;
+}
 async function overwrites(ctx2, targets, name, b) {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx2, ids, READ5, async (c, l) => {
+    if (hasTimeline(b.scene) && !await canPlayTimed(c)) return { existing: void 0, scene: false, note: void 0, scripts: [] };
     const existing = await getScene(c, name);
     let scene = false;
-    if (existing && b) {
-      const expected = sansPower(b.scene);
-      if (typeof expected.image === "string") {
-        const grid = await gridOf(c, l);
-        const id = b.image && b.image.w === grid.w && b.image.h === grid.h ? await findSavedImage(c, b.image) : void 0;
-        if (id) expected.image = id;
-        else delete expected.image;
-        scene = !id && b.image && b.image.w === grid.w && b.image.h === grid.h ? true : !sameDoc(sansPower(existing), expected);
-      } else scene = !sameDoc(sansPower(existing), expected);
-    } else scene = !!existing;
-    let script = false;
-    if (b?.script?.source !== void 0) {
-      const ls = await listing(c);
-      script = present(ls, b.script.name) && !builtIn(ls, b.script.name) && await c.getText(`/api/js/${enc5(b.script.name)}`) !== b.script.source;
+    let note;
+    if (existing) {
+      const expected = await expectedScene(c, await gridOf(c, l), b);
+      scene = !expected || !sameDoc(sansPower(existing), expected);
+      if (scene) note = timelineNote(existing, expected ?? b.scene);
     }
-    return { scene, script };
+    const scripts = [];
+    const uploaded = b.scripts.filter((s) => s.source !== void 0);
+    if (uploaded.length) {
+      const ls = await listing(c);
+      for (const s of uploaded) {
+        if (present(ls, s.name) && !builtIn(ls, s.name) && await c.getText(`/api/js/${enc5(s.name)}`) !== s.source) scripts.push(s.name);
+      }
+    }
+    return { existing, scene, note, scripts };
   });
   const replacing = [];
   const what = [];
+  const stored = /* @__PURE__ */ new Map();
   for (const r of seen) {
     if (!r.ok) continue;
+    if (r.existing !== void 0) stored.set(r.deviceId, r.existing);
     if (r.scene) {
       replacing.push(`scene@${r.deviceId}`);
-      what.push(`scene "${name}" on ${r.lamp}`);
+      what.push(`scene "${name}" on ${r.lamp}${r.note ? ` (${r.note})` : ""}`);
     }
-    if (r.script) {
-      replacing.push(`script@${r.deviceId}`);
-      what.push(`script "${b.script.name}" on ${r.lamp}`);
+    for (const s of r.scripts) {
+      replacing.push(`script ${s}@${r.deviceId}`);
+      what.push(`script "${s}" on ${r.lamp}`);
     }
   }
-  return { replacing, what };
+  return { replacing, what, stored };
+}
+async function dropsStoredTimeline(c, name, doc, seen) {
+  if (mentionsTimeline(doc)) return doc;
+  if (seen !== void 0) return seen && hasTimeline(seen) ? { ...doc, cues: [] } : doc;
+  const stored = await getScene(c, name);
+  if (stored && hasTimeline(stored)) throw new Error("its scene has a timeline: run again to confirm");
+  return doc;
 }
 async function writeBundle(ctx2, tool, args, targets, name, b, from) {
-  const { replacing, what } = await overwrites(ctx2, targets, name, b);
+  const { replacing, what, stored } = await overwrites(ctx2, targets, name, b);
   if (replacing.length) {
     const ask = confirmContent(
       ctx2,
@@ -61217,8 +61385,9 @@ async function writeBundle(ctx2, tool, args, targets, name, b, from) {
     if (ask) return result(ask);
   }
   return result({ results: await fanout(ctx2, targets.map((l) => l.deviceId), SCENES, async (c, l) => {
-    const grid = await gridOf(c, l);
-    const warnings = await copyScene(c, grid, { name, scene: b.scene, ...b.script ? { script: b.script } : {}, ...b.image ? { image: b.image } : {} });
+    if (hasTimeline(b.scene) && !await canPlayTimed(c)) throw new Error(TIMED_UNSUPPORTED);
+    const scene = await dropsStoredTimeline(c, name, b.scene, stored.get(l.deviceId));
+    const warnings = await copyScene(c, await gridOf(c, l), { name, scene, scripts: b.scripts, images: b.images });
     return { name, ...warnings.length ? { warning: warnings.join("; ") } : {} };
   }) });
 }
@@ -61226,14 +61395,15 @@ function registerScenesTools(server2, ctx2) {
   const library = new Library(join8(ctx2.stateDir, "library"));
   server2.registerTool("scenes_list", {
     title: "List scenes",
-    description: "List the scenes saved on a lamp (name and document; up to 32) and which one is active (`active`, null when the lamp no longer shows it). Read-only.",
+    description: "List the scenes saved on a lamp (name and document; up to 32), which one is active (`active`, null when the lamp no longer shows it) and whether the lamp can play timed scenes (`timedScenes`, left out when the lamp could not be asked). Read-only.",
     inputSchema: { lamp: lampArg },
     annotations: ro
   }, async ({ lamp }) => guard(() => single(ctx2, lamp, READ5, async (c) => {
     const r = await c.get("/api/scenes");
     const st = await c.get("/api/state").catch(() => void 0);
     const scenes = r.scenes ?? [];
-    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null };
+    const timed = await canPlayTimed(c).catch(() => void 0);
+    return { scenes, count: scenes.length, max: 32, active: st?.scene ?? null, ...timed !== void 0 ? { timedScenes: timed } : {} };
   })));
   server2.registerTool("scene_get", {
     title: "Read a scene",
@@ -61247,12 +61417,12 @@ function registerScenesTools(server2, ctx2) {
   })));
   server2.registerTool("scene_put", {
     title: "Write a scene",
-    description: `Create or overwrite a scene on lamps from a document (\`script\` must exist on the lamp, \`image\` is a saved image id of that lamp; a scene does not change power unless \`on\` is given explicitly). Up to 32 scenes per lamp (more fails with "scene store full"). ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
+    description: `Create or overwrite a scene on lamps from a document (\`script\` must exist on the lamp, \`image\` is a saved image id of that lamp; a scene does not change power unless \`on\` is given explicitly). Up to 32 scenes per lamp (more fails with "scene store full"). A timed scene adds \`cues\` (looks at rising times), \`loop\` and \`fade\`, e.g. \`{"color":[255,80,0],"loop":60,"fade":2,"cues":[{"at":10,"fade":3,"color":[0,120,255]}]}\`; the lamp must report \`timedScenes\` (see scenes_list). To change a timed scene read it with scene_get, change it and write the whole document back: a document without cues, loop and fade removes a stored timeline. ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
     inputSchema: { lamps: lampsArg, name: sceneName, doc: sceneDoc, confirm: confirmArg3 },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
   }, async (args) => guard(async () => {
     const targets = ctx2.registry.resolveTargets(normLamps(args.lamps));
-    const stale = await differing(ctx2, targets, args.name, args.doc);
+    const { stale, stored } = await differing(ctx2, targets, args.name, args.doc);
     if (stale.length) {
       const ask = confirmContent(
         ctx2,
@@ -61261,18 +61431,19 @@ function registerScenesTools(server2, ctx2) {
         args.confirm,
         args.doc,
         stale.map((s) => `scene@${s.deviceId}`),
-        `Overwrite scene "${args.name}" on ${stale.map((s) => s.lamp).join(", ")}.`
+        `Overwrite scene "${args.name}" on ${stale.map((s) => s.note ? `${s.lamp} (${s.note})` : s.lamp).join(", ")}.`
       );
       if (ask) return result(ask);
     }
-    return result({ results: await fanout(ctx2, targets.map((l) => l.deviceId), SCENES, async (c) => {
-      await c.send("PUT", `/api/scenes/${enc5(args.name)}`, args.doc);
+    return result({ results: await fanout(ctx2, targets.map((l) => l.deviceId), SCENES, async (c, l) => {
+      if (hasTimeline(args.doc) && !await canPlayTimed(c)) throw new Error(TIMED_UNSUPPORTED);
+      await c.send("PUT", `/api/scenes/${enc5(args.name)}`, await dropsStoredTimeline(c, args.name, args.doc, stored.get(l.deviceId)));
       return { name: args.name };
     }) });
   }));
   server2.registerTool("scene_capture", {
     title: "Capture the current state as a scene",
-    description: `Save what a lamp shows right now (effect + tunes, image, colour, brightness; not power) as a scene. Replacing an existing scene of that name first returns {needsConfirmation, summary, confirm}: show it and repeat with \`confirm\` only after the user agrees. ${NEEDS_SCENES}`,
+    description: `Save what a lamp shows right now (effect + tunes, image, colour, brightness; not power) as a scene. Replacing an existing scene of that name first returns {needsConfirmation, summary, confirm}: show it and repeat with \`confirm\` only after the user agrees. A scene with a timeline is never captured over: that fails at once (capture to a new name). ${NEEDS_SCENES}`,
     inputSchema: { lamp: lampArg, name: sceneName, confirm: confirmArg3 },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
   }, async (args) => guard(async () => {
@@ -61280,6 +61451,9 @@ function registerScenesTools(server2, ctx2) {
     const refused = await ctx2.registry.refusalFresh(l, SCENES);
     if (refused) return failure2(`${l.name}: ${refused}`);
     const existing = await ctx2.registry.call(l.deviceId, (c) => getScene(c, args.name)).catch(() => null);
+    if (existing && hasTimeline(existing)) {
+      return result({ lamp: l.name, deviceId: l.deviceId, ok: false, reason: "scene has a timeline: capture to a new name" }, true);
+    }
     if (existing) {
       const ask = confirmContent(
         ctx2,
@@ -61299,13 +61473,18 @@ function registerScenesTools(server2, ctx2) {
   }));
   server2.registerTool("scene_activate", {
     title: "Activate a scene",
-    description: "Apply a saved scene on lamps (effect/image/colour/brightness; power is left as is). Lamps in one swarm mirror it, so one member gets the request and the others report `viaSwarm`. Needs the `control` permission on AI keys. " + PER_LAMP4,
-    inputSchema: { lamps: lampsArg, name: sceneName },
+    description: "Apply a saved scene on lamps (effect/image/colour/brightness). Two or more lamps or swarms (a swarm counts once) start at one shared moment read from a lamp's clock, so a timed scene runs in step; then `clock: false` on a lamp means it started on arrival instead (no time sync, or firmware older than 2.10; still a success). `timed: true` means the scene runs a timeline. Power is left alone unless `on: true` switches the lamps on. Lamps in one swarm mirror it, so one member gets the request and the others report `viaSwarm`. Needs the `control` permission on AI keys. " + PER_LAMP4,
+    inputSchema: { lamps: lampsArg, name: sceneName, on: external_exports.boolean().optional().describe("true: also switch the lamps on; leave out to keep their power") },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
-  }, async ({ lamps, name }) => guard(async () => result({ results: await swarmFanout(ctx2, normLamps(lamps), CONTROL3, async (c) => {
-    const r = await c.send("POST", `/api/scenes/${enc5(name)}/activate`);
-    return { name, active: true, ...r?.scene ? { scene: r.scene } : {} };
-  }) })));
+  }, async ({ lamps, name, on }) => guard(async () => {
+    let startAt;
+    let shared = false;
+    const prepare = async (groups) => {
+      shared = groups.length >= 2;
+      if (shared) startAt = await sharedStart(groups.map((g) => () => ctx2.registry.call(g[0].deviceId, lampClock)));
+    };
+    return result({ results: await swarmFanout(ctx2, normLamps(lamps), CONTROL3, async (c) => ({ name, active: true, ...startReport(await startScene(c, name, { startAt, on }), shared) }), prepare) });
+  }));
   server2.registerTool("scene_delete", {
     title: "Delete a scene",
     description: `Delete a scene from lamps. Always two-step: the first call returns {needsConfirmation, summary, confirm} naming the lamps that have it; show it to the user and repeat with \`confirm\` only after they agree. ${NEEDS_SCENES} ${PER_LAMP4}`,
@@ -61347,7 +61526,7 @@ function registerScenesTools(server2, ctx2) {
   }));
   server2.registerTool("scene_copy", {
     title: "Copy a scene between lamps",
-    description: `Copy a scene from one lamp to others as the apps' swarm sync does: an uploaded script (source + tune values) and the scene's image travel along (the image is saved on the target, the scene points at its new id); a target with another grid gets the scene without the image and a \`warning\`; a built-in script must exist on the target. The scene is written without power. ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
+    description: `Copy a scene from one lamp to others as the apps' swarm sync does: the uploaded scripts (source + tune values) and the images of the scene and of each of its cues travel along (an image is saved on the target, the scene points at its new id); a target with another grid gets the scene without that image and a \`warning\`; a built-in script the scene itself names must exist on the target, one only a cue names gives a \`warning\` when it is missing. A timed scene is only copied to lamps that report \`timedScenes\`. The scene is written without power. ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
     inputSchema: { from: lampArg.describe("Source lamp name or deviceId"), name: sceneName, to: lampsArg, confirm: confirmArg3 },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
   }, async (args) => guard(async () => {
@@ -61365,13 +61544,13 @@ function registerScenesTools(server2, ctx2) {
   }));
   server2.registerTool("library_save_scene", {
     title: "Save a scene to the library",
-    description: "Save a scene from a lamp into the library on this computer under the same name, with its uploaded script (source + tune values) and its image pixels, so it can be pushed to other lamps. Replacing a different library entry first returns {needsConfirmation, summary, confirm}: show it and repeat with `confirm` only after the user agrees. Reads the lamp only.",
+    description: "Save a scene from a lamp into the library on this computer under the same name, with the uploaded scripts (source + tune values) and image pixels of the scene and its cues, so it can be pushed to other lamps. Replacing a different library entry first returns {needsConfirmation, summary, confirm}: show it and repeat with `confirm` only after the user agrees. Reads the lamp only.",
     inputSchema: { lamp: lampArg, name: sceneName, confirm: confirmArg3 },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
   }, async (args) => guard(async () => {
     const [r] = await fanout(ctx2, [args.lamp], READ5, (c) => readBundle(c, args.name));
     if (!r.ok) return result(r, true);
-    const b = { scene: r.scene, ...r.script ? { script: r.script } : {}, ...r.image ? { image: r.image } : {} };
+    const b = { scene: r.scene, scripts: r.scripts, images: r.images };
     const doc = toLibrary(b);
     const exists = library.list("scenes").includes(args.name);
     const replaced = exists && digest(library.readScene(args.name)) !== digest(doc);
@@ -61388,20 +61567,23 @@ function registerScenesTools(server2, ctx2) {
       if (ask) return result(ask);
     }
     library.writeScene(args.name, doc);
+    const start = b.scripts.find((s) => s.name === b.scene.script);
     return result({
       lamp: r.lamp,
       deviceId: r.deviceId,
       ok: true,
       name: args.name,
       replaced,
-      script: b.script?.name ?? null,
-      scriptSource: b.script?.source !== void 0,
-      image: !!b.image
+      script: start?.name ?? null,
+      scriptSource: start?.source !== void 0,
+      image: !!imageFor(b.images, b.scene.image),
+      scripts: b.scripts.map((s) => s.name),
+      images: Object.keys(b.images).length
     });
   }));
   server2.registerTool("library_push_scene", {
     title: "Push a library scene to lamps",
-    description: `Write a scene from the library on this computer to lamps, with its script and image (as scene_copy). ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
+    description: `Write a scene from the library on this computer to lamps, with its scripts and images (as scene_copy). ${CONFIRM_NOTE2} ${NEEDS_SCENES} ${PER_LAMP4}`,
     inputSchema: { name: sceneName.describe("Library scene name (see library_list)"), lamps: lampsArg, confirm: confirmArg3 },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
   }, async (args) => guard(async () => {
@@ -61413,23 +61595,351 @@ function registerScenesTools(server2, ctx2) {
 async function differing(ctx2, targets, name, doc) {
   const ids = targets.filter((l) => allows(l, SCENES)).map((l) => l.deviceId);
   const seen = await fanout(ctx2, ids, READ5, (c) => getScene(c, name).then((scene) => ({ scene })));
-  return seen.filter((r) => r.ok && r.scene && !sameDoc(r.scene, doc)).map((r) => ({ lamp: r.lamp, deviceId: r.deviceId }));
+  const out = [];
+  const stored = /* @__PURE__ */ new Map();
+  for (const r of seen) {
+    if (r.ok) stored.set(r.deviceId, r.scene);
+    if (!r.ok || !r.scene || sameDoc(r.scene, doc)) continue;
+    const note = timelineNote(r.scene, doc);
+    out.push({ lamp: r.lamp, deviceId: r.deviceId, ...note ? { note } : {} });
+  }
+  return { stale: out, stored };
 }
+var imageToFile = (i) => ({ w: i.w, h: i.h, ...i.label ? { label: i.label } : {}, pixels: Buffer.from(i.pixels).toString("base64") });
+var imageFromFile = (j) => ({ w: j.w, h: j.h, pixels: new Uint8Array(Buffer.from(j.pixels, "base64")), ...j.label ? { label: j.label } : {} });
 function toLibrary(b) {
+  const script = b.scripts.find((s) => s.name === b.scene.script);
+  const image = imageFor(b.images, b.scene.image);
+  const scripts = b.scripts.filter((s) => s.name !== b.scene.script);
+  const images = Object.entries(b.images).filter(([id]) => id !== b.scene.image);
   return {
     scene: b.scene,
-    ...b.script ? { script: b.script } : {},
-    ...b.image ? { image: { w: b.image.w, h: b.image.h, ...b.image.label ? { label: b.image.label } : {}, pixels: Buffer.from(b.image.pixels).toString("base64") } } : {}
+    ...script ? { script } : {},
+    ...image ? { image: imageToFile(image) } : {},
+    ...scripts.length ? { scripts } : {},
+    ...images.length ? { images: Object.fromEntries(images.map(([id, i]) => [id, imageToFile(i)])) } : {}
   };
 }
 function fromLibrary(o) {
   const j = o;
-  if (!j.scene || typeof j.scene !== "object") return { scene: o };
-  return {
-    scene: j.scene,
-    ...j.script ? { script: j.script } : {},
-    ...j.image ? { image: { w: j.image.w, h: j.image.h, pixels: new Uint8Array(Buffer.from(j.image.pixels, "base64")), ...j.image.label ? { label: j.image.label } : {} } } : {}
-  };
+  if (!j.scene || typeof j.scene !== "object") return { scene: o, scripts: [], images: {} };
+  const images = {};
+  if (j.image && typeof j.scene.image === "string") images[j.scene.image] = imageFromFile(j.image);
+  for (const [id, i] of Object.entries(j.images ?? {})) images[id] = imageFromFile(i);
+  return { scene: j.scene, scripts: [...j.script ? [j.script] : [], ...j.scripts ?? []], images };
+}
+
+// src/store/plays.ts
+import { randomUUID } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync6, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { join as join9 } from "node:path";
+var MAX_NAME = 64;
+var MAX_ENTRIES = 64;
+var targetKey = (t) => "swarm" in t ? `swarm:${t.swarm}` : `lamp:${t.deviceId ?? t.lamp}`;
+var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var isStr = (v) => typeof v === "string";
+function parseEntry(v) {
+  if (!isObj(v) || !isObj(v.target) || !isObj(v.action)) return null;
+  const t = v.target, a = v.action;
+  let target;
+  if (isStr(t.swarm)) target = { swarm: t.swarm };
+  else if (isStr(t.lamp) && (t.deviceId === void 0 || isStr(t.deviceId))) {
+    target = t.deviceId === void 0 ? { lamp: t.lamp } : { lamp: t.lamp, deviceId: t.deviceId };
+  } else return null;
+  let action;
+  if (isStr(a.scene)) action = { scene: a.scene };
+  else if (a.off === true) action = { off: true };
+  else return null;
+  return { target, action };
+}
+function parsePlays(text) {
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(j)) return null;
+  const out = [];
+  for (const p of j) {
+    if (!isObj(p) || !isStr(p.id) || !isStr(p.name) || !Array.isArray(p.entries)) return null;
+    const entries = p.entries.map(parseEntry);
+    if (entries.some((e) => e === null)) return null;
+    out.push({ id: p.id, name: p.name, entries });
+  }
+  return out;
+}
+var same2 = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+function checkOnePerTarget(entries) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const e of entries) {
+    const k = targetKey(e.target);
+    if (seen.has(k)) {
+      throw new Error(`two entries for the same lamp or swarm (${"swarm" in e.target ? e.target.swarm : e.target.lamp})`);
+    }
+    seen.add(k);
+  }
+}
+var PlayStore = class {
+  constructor(dir) {
+    this.dir = dir;
+    this.file = join9(dir, "plays.json");
+  }
+  dir;
+  file;
+  list() {
+    const plays = this.read() ?? [];
+    return plays.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  }
+  get(name) {
+    return (this.read() ?? []).find((p) => same2(p.name, name));
+  }
+  /** True when `plays.json` exists but cannot be read as Plays (it is moved aside on the next save). */
+  unreadable() {
+    return this.read() === null;
+  }
+  /** `movedAside`: the backup's file name, when an unreadable file had to be moved aside first. */
+  put(name, entries) {
+    const trimmed = name.trim();
+    if (trimmed.length < 1 || trimmed.length > MAX_NAME) throw new Error("a Play needs a name of 1\u201364 characters");
+    if (entries.length > MAX_ENTRIES) throw new Error("a Play has at most 64 entries");
+    checkOnePerTarget(entries);
+    const read = this.read();
+    const movedAside = read === null ? this.moveAside() : void 0;
+    const plays = read ?? [];
+    const i = plays.findIndex((p) => same2(p.name, trimmed));
+    const id = plays[i]?.id ?? randomUUID().toUpperCase();
+    const play = { id, name: trimmed, entries: entries.map((e) => parseEntry(e)) };
+    if (i >= 0) plays[i] = play;
+    else plays.push(play);
+    this.write(plays);
+    return { play, replaced: i >= 0, ...movedAside ? { movedAside } : {} };
+  }
+  /** An unreadable file holds no Play to delete: nothing is moved or written. */
+  delete(name) {
+    const plays = this.read() ?? [];
+    const kept = plays.filter((p) => !same2(p.name, name));
+    if (kept.length === plays.length) return false;
+    this.write(kept);
+    return true;
+  }
+  /** A missing file → no Plays; a file that is not Plays (bad JSON, other shape) → null; any other read error is thrown. */
+  read() {
+    let text;
+    try {
+      text = readFileSync6(this.file, "utf8");
+    } catch (e) {
+      if (e.code === "ENOENT") return [];
+      throw e;
+    }
+    return parsePlays(text);
+  }
+  /** Move the unreadable file to the first free `plays.unreadable[-N].json`, never over an earlier backup; returns that name. */
+  moveAside() {
+    let n = 1;
+    const name = () => n === 1 ? "plays.unreadable.json" : `plays.unreadable-${n}.json`;
+    while (existsSync2(join9(this.dir, name()))) n++;
+    renameSync4(this.file, join9(this.dir, name()));
+    return name();
+  }
+  write(plays) {
+    mkdirSync4(this.dir, { recursive: true });
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync5(tmp, JSON.stringify(plays, null, 2) + "\n");
+    renameSync4(tmp, this.file);
+  }
+};
+
+// src/tools/plays.ts
+var READ6 = { minRole: "user" };
+var CONTROL4 = { perm: "control", minRole: "user" };
+var confirmArg4 = external_exports.string().optional().describe("Token from a previous needsConfirmation answer");
+var playName = external_exports.string().min(1).max(64).describe("Play name (1\u201364 characters, unique without regard to case)");
+var WHERE = "Plays live on this computer, in `plays.json` next to the fleet; they are separate from the Theater in the apps. Use `lamps_list`, `swarms_list` and `scenes_list` for the lamp names, swarm ids and scene names to use.";
+var entryShape = external_exports.object({
+  lamp: external_exports.string().min(1).optional().describe("A lamp name or deviceId (give this or `swarm`)"),
+  swarm: external_exports.string().min(1).optional().describe("A swarm id from `swarms_list` (give this or `lamp`)"),
+  scene: sceneName.optional().describe("The scene to show, stored on that lamp (give this or `off`)"),
+  off: external_exports.boolean().optional().describe("true: switch the target off (give this or `scene`)")
+});
+function membersOf(fleet, e) {
+  const t = e.target;
+  if ("swarm" in t) return fleet.filter((l) => l.swarmId === t.swarm);
+  const byId = t.deviceId ? fleet.find((l) => l.deviceId === t.deviceId) : void 0;
+  const found = byId ?? fleet.find((l) => l.name.toLowerCase() === t.lamp.toLowerCase());
+  return found ? [found] : [];
+}
+function build(ctx2, args) {
+  const entries = args.map((a, i) => {
+    const n = i + 1;
+    if (a.lamp === void 0 === (a.swarm === void 0)) throw new Error(`entry ${n}: give exactly one of lamp and swarm`);
+    if (a.scene === void 0 === (a.off !== true)) throw new Error(`entry ${n}: give exactly one of scene and off`);
+    const action = a.scene !== void 0 ? { scene: a.scene } : { off: true };
+    if (a.swarm !== void 0) return { target: { swarm: a.swarm.trim() }, action };
+    let l;
+    try {
+      l = ctx2.registry.lookup(a.lamp);
+    } catch (e) {
+      throw new Error(`entry ${n}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return { target: { lamp: l.name, deviceId: l.deviceId }, action };
+  });
+  checkOnePerTarget(entries);
+  return entries;
+}
+var hasSwarm = (entries) => entries.some((e) => "swarm" in e.target);
+var entryCount = (n) => `${n} ${n === 1 ? "entry" : "entries"}`;
+function startFailure(err, l, scene) {
+  if (scene && err instanceof LampHttpError && err.status === 404) {
+    return err.message === "no such scene" ? "scene missing on lamp" : `scene cannot start: ${err.message}`;
+  }
+  return explain(err, l, CONTROL4);
+}
+async function warningsFor(ctx2, entries) {
+  if (hasSwarm(entries)) await refreshSwarms(ctx2);
+  const fleet = ctx2.registry.list();
+  const out = [];
+  for (const e of entries) {
+    if (!("scene" in e.action)) continue;
+    const scene = e.action.scene;
+    const members2 = membersOf(fleet, e);
+    if (!members2.length) {
+      if ("swarm" in e.target) out.push(`swarm ${e.target.swarm}: no known member`);
+      continue;
+    }
+    const seen = await fanout(ctx2, members2.map((l) => l.deviceId), READ6, (c) => getScene(c, scene).then((s) => ({ has: s !== null })));
+    for (const r of seen) {
+      if (!r.ok) out.push(`${r.lamp}: could not be asked whether it has scene ${scene} (${r.reason})`);
+      else if (!r.has) out.push(`${r.lamp}: no scene ${scene}`);
+    }
+  }
+  return out;
+}
+async function runEntry(ctx2, e, candidates, startAt, shared, refused) {
+  const head = { target: e.target, ..."scene" in e.action ? { scene: e.action.scene } : { off: true } };
+  if (!candidates.length) return { ...head, ok: false, reason: refused ?? ("swarm" in e.target ? "swarm has no known member" : "lamp not known to this assistant") };
+  let first;
+  let unreachable;
+  for (const l of candidates) {
+    try {
+      const r = await ctx2.registry.call(l.deviceId, async (c) => {
+        if ("scene" in e.action) return startReport(await startScene(c, e.action.scene, { startAt, on: true }), shared);
+        await c.send("POST", "/api/power", { on: false });
+        return {};
+      });
+      return { ...head, ok: true, lamp: l.name, ...r };
+    } catch (err) {
+      const reason = startFailure(err, l, "scene" in e.action);
+      if (err instanceof LampUnreachable) unreachable ??= reason;
+      else first ??= reason;
+    }
+  }
+  return { ...head, ok: false, reason: first ?? unreachable };
+}
+function registerPlaysTools(server2, ctx2) {
+  const store = new PlayStore(ctx2.stateDir);
+  server2.registerTool("plays_list", {
+    title: "List Plays",
+    description: `List the Plays: named lists of entries, each naming one lamp or one swarm and what it does (show a scene stored on it, or switch off). ${WHERE} An entry whose lamp is not known to this assistant, or whose swarm has no known member, carries a \`problem\`. \`unreadable: 'plays.json'\` means the file exists but cannot be read as Plays: it is kept, and moved aside on the next save. Makes no lamp request.`,
+    inputSchema: {},
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, async () => guard(async () => {
+    const fleet = ctx2.registry.list();
+    const plays = store.list().map((p) => ({
+      name: p.name,
+      entries: p.entries.map((e) => {
+        const here = membersOf(fleet, e)[0];
+        const target = "swarm" in e.target ? { swarm: e.target.swarm } : { lamp: here?.name ?? e.target.lamp, ...e.target.deviceId ? { deviceId: e.target.deviceId } : {} };
+        const problem = "swarm" in e.target ? here ? void 0 : "swarm has no known member" : here ? void 0 : "lamp not known to this assistant";
+        return { ...target, ...e.action, ...problem ? { problem } : {} };
+      })
+    }));
+    return result({ plays, count: plays.length, ...store.unreadable() ? { unreadable: "plays.json" } : {} });
+  }));
+  server2.registerTool("play_put", {
+    title: "Create or replace a Play",
+    description: `Create a Play, or replace the one of that name, from 1\u201364 entries: each exactly one of \`lamp\` / \`swarm\` and exactly one of \`scene\` / \`off\`; one entry per lamp or swarm. ${WHERE} Scenes missing on a lamp are reported as \`warnings\`; the Play is saved anyway. Replacing a Play with different entries first returns {needsConfirmation, summary, confirm}: show it and repeat with \`confirm\` only after the user agrees. \`movedAside\` names the backup an unreadable \`plays.json\` was moved to before the save.`,
+    inputSchema: { name: playName, entries: external_exports.array(entryShape).min(1).max(64), confirm: confirmArg4 },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+  }, async (args) => guard(async () => {
+    const entries = build(ctx2, args.entries);
+    const old = store.get(args.name);
+    if (old && stable(old.entries) !== stable(entries)) {
+      const ask = confirmContent(
+        ctx2,
+        "play_put",
+        args,
+        args.confirm,
+        entries,
+        [old.name],
+        `Replace the Play "${old.name}" (${entryCount(old.entries.length)}) with ${entryCount(entries.length)}.`
+      );
+      if (ask) return result(ask);
+    }
+    const { play, replaced, movedAside } = store.put(args.name, entries);
+    let warnings;
+    try {
+      warnings = await warningsFor(ctx2, entries);
+    } catch (e) {
+      warnings = [`the scenes could not be checked (${errorText(e)})`];
+    }
+    return result({
+      ok: true,
+      name: play.name,
+      entries: play.entries.length,
+      replaced,
+      ...movedAside ? { movedAside } : {},
+      ...warnings.length ? { warnings } : {}
+    });
+  }));
+  server2.registerTool("play_delete", {
+    title: "Delete a Play",
+    description: `Delete a Play. Always two-step: the first call returns {needsConfirmation, summary, confirm}; show it to the user and repeat with \`confirm\` only after they agree. ${WHERE}`,
+    inputSchema: { name: playName, confirm: confirmArg4 },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  }, async (args) => guard(async () => {
+    const p = store.get(args.name);
+    if (!p) return failure2(`no Play "${args.name}"`);
+    const ask = confirmContent(
+      ctx2,
+      "play_delete",
+      args,
+      args.confirm,
+      p.entries,
+      [p.name],
+      `Delete the Play "${p.name}" (${entryCount(p.entries.length)}). This can't be undone.`
+    );
+    if (ask) return result(ask);
+    store.delete(p.name);
+    return result({ ok: true, deleted: p.name });
+  }));
+  server2.registerTool("play_start", {
+    title: "Start a Play",
+    description: "Apply a Play: its scene entries switch their lamps on and, when there are two or more, start together at one shared moment; its `off` entries switch off. Lamps without an entry are left alone, and one failing entry never stops the others (each result says `ok` or why not). A swarm entry is one request to one member, the swarm relays it; if that member fails the next is tried. `clock: false` on a result means that lamp started on arrival instead of at the shared moment (no time sync, or firmware older than 2.10; still a success); `timed: true` means the scene runs a timeline. Writes nothing to a lamp. Needs the `control` permission on AI keys. " + WHERE,
+    inputSchema: { name: playName },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, async ({ name }) => guard(async () => {
+    const play = store.get(name);
+    if (!play) return failure2(`no Play "${name}"`);
+    if (hasSwarm(play.entries)) await refreshSwarms(ctx2);
+    const fleet = ctx2.registry.list();
+    const plan = await Promise.all(play.entries.map(async (e) => {
+      const members2 = membersOf(fleet, e);
+      const allowed = [];
+      let refused;
+      for (const l of members2) {
+        const r = await ctx2.registry.refusalFresh(l, CONTROL4);
+        if (r) refused ??= r;
+        else allowed.push(l);
+      }
+      return { e, allowed, refused };
+    }));
+    const starting = plan.filter((p) => "scene" in p.e.action && p.allowed.length);
+    const shared = starting.length >= 2;
+    const startAt = shared ? await sharedStart(starting.map((p) => () => ctx2.registry.call(p.allowed[0].deviceId, lampClock))) : void 0;
+    const results = await Promise.all(plan.map((p) => runEntry(ctx2, p.e, p.allowed, startAt, shared, p.refused)));
+    return result({ play: play.name, results });
+  }));
 }
 
 // src/tools/stream.ts
@@ -61449,7 +61959,7 @@ var wrapper_default = import_websocket.default;
 
 // src/stream/sources.ts
 var import_omggif = __toESM(require_omggif(), 1);
-import { readFileSync as readFileSync6, statSync as statSync2 } from "node:fs";
+import { readFileSync as readFileSync7, statSync as statSync2 } from "node:fs";
 var MAX_GIF_FRAMES = 1e3;
 var MAX_PNG_FRAMES = 1e3;
 var MAX_DECODE_PIXELS = 256 * 1024 * 1024;
@@ -61520,7 +62030,7 @@ function openGif(path) {
   const st = statSync2(path);
   if (!st.isFile()) throw new Error("gifPath is not a file");
   if (st.size > MAX_PNG_BYTES) throw new Error(`GIF file is ${st.size} bytes; at most ${MAX_PNG_BYTES} (16 MB)`);
-  const buf = readFileSync6(path);
+  const buf = readFileSync7(path);
   const sig = buf.toString("ascii", 0, 6);
   if (buf.length < 13 || sig !== "GIF87a" && sig !== "GIF89a") throw new Error("not a GIF file");
   const w = buf.readUInt16LE(6), h = buf.readUInt16LE(8);
@@ -61894,7 +62404,7 @@ function registerStreamTools(server2, ctx2) {
 
 // src/server.ts
 var SERVER_NAME = "plaiiin-lamps";
-var SERVER_VERSION = "0.3.8";
+var SERVER_VERSION = "0.4.0";
 var INSTRUCTIONS = 'Controls PlaiiinLight lamps on the local network. Start with lamps_list (or lamps_discover to find lamps). Tools that target lamps take `lamps` as names, deviceIds or "all" and report one result per lamp. Access is per lamp: an AI access key only allows the permissions the owner granted \u2014 a refusal names the missing permission; never try to work around it. Destructive tools first return {needsConfirmation, summary, confirm}: show the summary to the user and call again with confirm only after they agree. Reach lamps only through these tools: if one you need seems to be missing, say so instead of calling a lamp\'s web interface or HTTP API yourself.';
 function buildServer(ctx2, opts = {}) {
   const instructions = opts.guidance ? INSTRUCTIONS + GUIDANCE_INSTRUCTIONS : INSTRUCTIONS;
@@ -61906,6 +62416,7 @@ function buildServer(ctx2, opts = {}) {
   registerEffectsTools(server2, ctx2);
   registerImagesTools(server2, ctx2);
   registerScenesTools(server2, ctx2);
+  registerPlaysTools(server2, ctx2);
   registerStreamTools(server2, ctx2);
   registerOtaTools(server2, ctx2);
   return server2;

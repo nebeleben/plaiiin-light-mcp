@@ -17,6 +17,8 @@ export interface FakeLampOpts {
   firmware?: string; form?: string; target?: string; swarmId?: string;
   hang?: boolean;
   maxBrightness?: number | null; onlyWhenOn?: boolean;
+  /** Firmware 2.10 timed scenes (default true); false emulates older firmware. */
+  timedScenes?: boolean;
 }
 
 export interface FakeScene { [k: string]: unknown }
@@ -36,6 +38,11 @@ export interface FakeLampState {
   frames: Buffer[];
   images: Map<string, { w: number; h: number; label?: string; data: Buffer }>;
   scenes: Map<string, FakeScene>;
+  timedScenes: boolean;
+  /** The lamp's clock as GET /api/ntp reports it. */
+  ntp: { synced: boolean; now: number | null };
+  /** One entry per successful scene activation, in order. */
+  activations: Array<{ name: string; startAt?: number; on?: boolean }>;
   swarm: { member: boolean; id: string; enabled: boolean; channel: number } | null; // null => 404
   whoamiPerms: boolean;                       // false: emulate old firmware (no perms in whoami)
   otaReceived: Buffer | null;
@@ -83,7 +90,11 @@ const ROUTES: Route[] = [
     vendor: 'plaiiin', apiVersion: '1', firmwareVersion: s.firmware, nodeName: s.name, deviceId: s.deviceId,
     ledCount: s.w * s.h, ledType: 'ws2812', lampType: s.form, lampForm: s.form, modelName: s.form, modelVersion: 'v1',
     physicalW: s.w, physicalH: s.h, logicalW: s.w, logicalH: s.h, pixelGroupW: 1, pixelGroupH: 1,
+    ...(s.timedScenes ? { timedScenes: true } : {}),
   }) },
+  { method: 'GET', re: /^\/api\/ntp$/, min: 'user', handle: ({ s, res }) => send(res, 200, {
+    enabled: s.ntp.synced, server: s.ntp.synced ? '192.0.2.1' : '', synced: s.ntp.synced,
+    lastSyncAgeS: s.ntp.synced ? 1 : null, now: s.ntp.now }) },
   { method: 'GET', re: /^\/api\/state$/, min: 'user', handle: ({ s, res }) => send(res, 200, {
     on: s.on, color: s.color, mode: s.mode, brightness: s.brightness, current: s.current, fps: s.fps, scene: s.scene,
   }) },
@@ -223,8 +234,16 @@ const ROUTES: Route[] = [
     const sc = s.scenes.get(m[1]!); if (!sc) return send(res, 404, 'no such scene'); send(res, 200, sc);
   } },
   { method: 'PUT', re: /^\/api\/scenes\/([\w-]{1,32})$/, min: 'creator', aiPerm: 'scenes', handle: (c) => {
-    if (!c.s.scenes.has(c.m[1]!) && c.s.scenes.size >= 32) return send(c.res, 507, 'scene store full');
-    c.s.scenes.set(c.m[1]!, json(c)); ok(c.res);
+    if (!c.s.scenes.has(c.m[1]!) && c.s.scenes.size >= 32) return send(c.res, 507, { error: 'scene limit reached', code: 507 });
+    const doc = json(c) as FakeScene;
+    const cues = doc.cues;
+    if (Array.isArray(cues) && cues.some((q, i) => i > 0 && Number(q?.at) <= Number(cues[i - 1]?.at))) return send(c.res, 400, { error: 'cue times must rise' });
+    const old = c.s.scenes.get(c.m[1]!);
+    if (old && !('cues' in doc) && !('loop' in doc) && !('fade' in doc)) {
+      for (const k of ['cues', 'loop', 'fade']) if (k in old) doc[k] = old[k];
+    }
+    if (Array.isArray(doc.cues) && doc.cues.length === 0) delete doc.cues;
+    c.s.scenes.set(c.m[1]!, doc); ok(c.res);
   } },
   { method: 'DELETE', re: /^\/api\/scenes\/([\w-]+)$/, min: 'creator', aiPerm: 'scenes', handle: (c) => {
     if (!c.s.scenes.delete(c.m[1]!)) return send(c.res, 404, 'no such scene');
@@ -233,6 +252,8 @@ const ROUTES: Route[] = [
   } },
   { method: 'POST', re: /^\/api\/scenes\/([\w-]+)\/capture$/, min: 'creator', aiPerm: 'scenes', handle: (c) => {
     const s = c.s;
+    const prev = s.scenes.get(c.m[1]!);
+    if (prev && ((Array.isArray(prev.cues) && prev.cues.length > 0) || prev.loop)) return send(c.res, 409, 'scene has a timeline: capture to a new name');
     const doc: FakeScene = s.mode === 'js' && s.current ? { script: s.current, params: s.params.get(s.current) ?? {} }
       : s.mode === 'frame' ? { mode: 'frame' } : { mode: 'api', color: s.color };
     doc.brightness = s.brightness;
@@ -254,7 +275,11 @@ const ROUTES: Route[] = [
     if (typeof sc.brightness === 'number') s.brightness = sc.brightness;
     if (typeof sc.on === 'boolean') s.on = sc.on;
     s.scene = c.m[1]!;
-    ok(c.res, { scene: sc });
+    if (!s.timedScenes) { s.activations.push({ name: c.m[1]! }); return ok(c.res, { scene: c.m[1] }); }   // older firmware ignores the body
+    const b = json(c);
+    if (b.on === true) s.on = true;
+    s.activations.push({ name: c.m[1]!, ...(typeof b.startAt === 'number' ? { startAt: b.startAt } : {}), ...(b.on === true ? { on: true } : {}) });
+    ok(c.res, { scene: c.m[1], timed: (Array.isArray(sc.cues) && sc.cues.length > 0) || !!sc.loop, clock: s.ntp.synced, power: b.on === true ? 'on' : 'kept' });
   } },
   // system
   { method: 'GET', re: /^\/api\/swarm$/, min: 'admin', aiPerm: 'swarm', handle: ({ s, res }) => s.swarm ? send(res, 200, s.swarm) : send(res, 404, 'not applicable') },
@@ -332,6 +357,7 @@ export function startFakeLamp(opts: FakeLampOpts): Promise<FakeLamp> {
     on: false, color: [255, 255, 255], mode: 'api', brightness: 128, current: null, scene: null, fps: 30,
     effects: new Map([['rainbow', ''], ['carousel', '']]), hardcoded: new Set(['rainbow', 'carousel']),
     params: new Map(), formPrompt: null, frame: null, frames: [], images: new Map(), scenes: new Map(),
+    timedScenes: opts.timedScenes ?? true, ntp: { synced: false, now: null }, activations: [],
     swarm: opts.swarmId ? { member: true, id: opts.swarmId, enabled: true, channel: 1 } : { member: false, id: '', enabled: false, channel: 1 },
     whoamiPerms: true, otaReceived: null, otaNextVersion: null, wsFrames: [], wsConnections: 0, wsRefused: 0,
     requests: [], inFlight: 0, maxConcurrency: 0, delayMs: 0, echoAuthOn500: false, lastAuthorization: undefined,
